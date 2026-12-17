@@ -1,0 +1,29 @@
+# Copyright (c) 2026 Bazaar Lens. All Rights Reserved.
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bazaar-lens-backend"
+version = "0.1.0"
+description = "Bazaar Lens — Evidence-first equity research prototype backend (Proprietary - All Rights Reserved)"
+readme = "../README.md"
+requires-python = ">=3.12"
+license = { text = "All Rights Reserved" }
+dependencies = [
+    "fastapi>=0.110.0",
+    "pydantic>=2.6.0",
+    "uvicorn>=0.29.0",
+    "pymupdf>=1.24.0",
+    "pdfplumber>=0.11.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["../tests"]
+pythonpath = ["."]
+addopts = "-q"

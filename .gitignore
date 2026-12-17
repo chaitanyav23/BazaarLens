@@ -1,0 +1,43 @@
+# Copyright (c) 2026 Bazaar Lens. All Rights Reserved.
+
+# Local research data & third-party primary corporate disclosures
+# Excluded from Git unless redistribution rights are explicitly established
+data/processed/
+data/raw_corpus/
+*.pdf
+
+# Local SQLite database files (WAL / SHM)
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Python runtime & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Frontend / Node build artifacts
+node_modules/
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+*.tsbuildinfo
+
+# Environment secrets & OS/editor scratch files
+.env
+.env.*
+!.env.example
+*~
+*.un~
+*.swp
+.DS_Store
+Thumbs.db

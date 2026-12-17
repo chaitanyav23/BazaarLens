@@ -3,9 +3,9 @@
 
 **Product Proposal | Young Builders' Program 2.0**
 
-**Product stage:** Concept transitioning into prototype  
-**Founder structure:** Individual builder  
-**Initial market:** Indian public equities  
+**Product stage:** Active prototype (`BL-01` through `BL-03` completed & accepted; `BL-04` next pending authorisation — see [docs/README.md](./docs/README.md) and [Implementation Backlog](./docs/product/implementation-backlog.md))
+**Founder structure:** Individual builder
+**Initial market:** Indian public equities
 **Primary domain:** AI in Financial Services, WealthTech and Capital Markets
 
 ---
