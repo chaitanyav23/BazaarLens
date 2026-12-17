@@ -152,7 +152,9 @@ Bazaar Lens aims to become an evidence-first intelligence layer for Indian capit
 **The central principle: Every important insight should be explainable, traceable and open to verification.**
 
 
-Initial repository structure decided:
+## 13. Initial repository structure decided
+
+```text
 BazaarLens/
 │
 ├── README.md
