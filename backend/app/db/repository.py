@@ -183,6 +183,7 @@ def insert_financial_fact_with_unit_normalisation(
     evidence_span_id: str,
     metric_code: str,
     source_metric_label: str,
+    accounting_standard: str,
     reporting_basis: str,
     financial_year: str,
     reporting_period: str,
@@ -190,13 +191,13 @@ def insert_financial_fact_with_unit_normalisation(
     period_end: str,
     raw_value_text: str,
     raw_unit: RawMonetaryUnit | str,
-    currency: str = "INR",
     extraction_method: str,
     validation_status: str,
     created_at: str,
+    currency: str = "INR",
     validation_notes: str | None = None,
 ) -> None:
-    """Normalise monetary unit deterministically to INR while preserving raw text and unit."""
+    """Normalise monetary unit deterministically to INR while preserving raw text, unit, and accounting standard."""
     norm = normalise_monetary_value(
         raw_value_text=raw_value_text,
         raw_unit=raw_unit,
@@ -206,12 +207,12 @@ def insert_financial_fact_with_unit_normalisation(
         """
         INSERT INTO financial_facts (
             fact_id, company_id, document_id, evidence_span_id,
-            metric_code, source_metric_label, reporting_basis,
+            metric_code, source_metric_label, accounting_standard, reporting_basis,
             financial_year, reporting_period, period_type, period_end,
             raw_value_text, currency, raw_unit, scale_multiplier,
             canonical_value_inr, display_value_crores,
             extraction_method, validation_status, validation_notes, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             fact_id,
@@ -220,6 +221,7 @@ def insert_financial_fact_with_unit_normalisation(
             evidence_span_id,
             metric_code,
             source_metric_label,
+            accounting_standard,
             reporting_basis,
             financial_year,
             reporting_period,
@@ -237,6 +239,102 @@ def insert_financial_fact_with_unit_normalisation(
             created_at,
         ),
     )
+
+
+def upsert_calculated_metric_with_inputs(
+    conn: sqlite3.Connection,
+    *,
+    calc_id: str,
+    company_id: str,
+    reporting_basis: str,
+    accounting_basis: str,
+    calc_metric_code: str,
+    formula_version: str,
+    metric_definition_note: str,
+    reporting_period: str,
+    comparison_period: str | None,
+    formula_expression: str,
+    computation_status: str,
+    output_value: str | None,
+    output_unit: str,
+    computed_at: str,
+    inputs: list[tuple[str, str]],
+) -> None:
+    """Persist a deterministic calculated metric and its leaf fact inputs cleanly.
+
+    Idempotency targets the full metric identity key:
+    (company_id, reporting_basis, accounting_basis, calc_metric_code,
+     formula_version, reporting_period, COALESCE(comparison_period, '')).
+    """
+    existing = conn.execute(
+        """
+        SELECT calc_id FROM calculated_metrics
+        WHERE company_id = ?
+          AND reporting_basis = ?
+          AND accounting_basis = ?
+          AND calc_metric_code = ?
+          AND formula_version = ?
+          AND reporting_period = ?
+          AND COALESCE(comparison_period, '') = COALESCE(?, '')
+        """,
+        (
+            company_id,
+            reporting_basis,
+            accounting_basis,
+            calc_metric_code,
+            formula_version,
+            reporting_period,
+            comparison_period,
+        ),
+    ).fetchone()
+
+    if existing is not None:
+        old_calc_id = str(existing["calc_id"])
+        conn.execute(
+            "DELETE FROM calculated_metric_inputs WHERE calc_id = ?",
+            (old_calc_id,),
+        )
+        conn.execute(
+            "DELETE FROM calculated_metrics WHERE calc_id = ?",
+            (old_calc_id,),
+        )
+
+    conn.execute(
+        """
+        INSERT INTO calculated_metrics (
+            calc_id, company_id, reporting_basis, accounting_basis,
+            calc_metric_code, formula_version, metric_definition_note,
+            reporting_period, comparison_period, formula_expression,
+            computation_status, output_value, output_unit, computed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            calc_id,
+            company_id,
+            reporting_basis,
+            accounting_basis,
+            calc_metric_code,
+            formula_version,
+            metric_definition_note,
+            reporting_period,
+            comparison_period,
+            formula_expression,
+            computation_status,
+            output_value,
+            output_unit,
+            computed_at,
+        ),
+    )
+
+    for input_role, fact_id in inputs:
+        conn.execute(
+            """
+            INSERT INTO calculated_metric_inputs (
+                calc_id, input_role, fact_id, company_id, reporting_basis
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (calc_id, input_role, fact_id, company_id, reporting_basis),
+        )
 
 
 def search_evidence_spans_fts(

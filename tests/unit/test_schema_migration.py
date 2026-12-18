@@ -11,9 +11,12 @@ import pytest
 from app.core.section_classification import BundledSectionRole
 from app.db.connection import init_schema, open_connection
 from app.db.migrations import (
+    BL02_1_SCHEMA_VERSION,
     CURRENT_SCHEMA_VERSION,
     SchemaMigrationError,
     get_schema_version,
+    migrate_bl02_1_to_bl04_v3,
+    migrate_bl02_to_bl02_1,
 )
 from app.db.repository import (
     insert_financial_fact_with_unit_normalisation,
@@ -257,7 +260,7 @@ def _build_legacy_bl02_db(db_file: Path, *, inject_corrupt_fact: bool = False) -
         """
     )
 
-    # Valid fact
+    # Valid fact with explicit Ind AS metadata note (span remains NULL heading for BL-02.1 test)
     conn.execute(
         """
         INSERT INTO financial_facts VALUES (
@@ -265,7 +268,7 @@ def _build_legacy_bl02_db(db_file: Path, *, inject_corrupt_fact: bool = False) -
             'REVENUE', 'Revenue from operations', 'CONSOLIDATED',
             'FY2027', 'FY2027-Q2', 'Q', '2026-09-30',
             '49,244', 'INR', 'CRORES', '10000000', '492440000000', '49244',
-            'pdfplumber-text-v1', 'AUTO_VALIDATED', NULL, '2026-12-17T15:06:00Z'
+            'pdfplumber-text-v1', 'AUTO_VALIDATED', 'IND_AS statement; legacy v1 sample.', '2026-12-17T15:06:00Z'
         )
         """
     )
@@ -349,6 +352,7 @@ def test_existing_bl02_database_migrates_cleanly_to_bl02_1(tmp_path: Path) -> No
         evidence_span_id="span_null_heading",
         metric_code="OTHER_INCOME",
         source_metric_label="Other income, net",
+        accounting_standard="IND_AS",
         reporting_basis="CONSOLIDATED",
         financial_year="FY2027",
         reporting_period="FY2027-Q2",
@@ -395,3 +399,350 @@ def test_corrupt_legacy_bl02_database_aborts_and_rolls_back_migration(
         r[1] for r in conn.execute("PRAGMA table_info(evidence_spans);").fetchall()
     }
     conn.close()
+
+
+def _build_v2_database_with_facts(
+    db_file: Path,
+    *,
+    facts: list[tuple[str, str, str, str | None, str | None]],
+) -> None:
+    """Create a real v2 (BL-02.1) database using v1 -> v2 migration, then seed custom v2 facts.
+
+    Each tuple in `facts` is: (fact_id, span_id, metric_code, section_heading, validation_notes).
+    """
+    conn = open_connection(db_file)
+    conn.executescript(LEGACY_BL02_DDL)
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute(
+        "INSERT INTO companies VALUES ('comp_infy', 'Infosys Limited', 'INE009A01021', 'INFY', '500209', 'IT', 3, 'CONSOLIDATED', '2026-12-17T15:00:00Z')"
+    )
+    conn.execute(
+        """
+        INSERT INTO source_documents VALUES (
+            'doc_infy_q2', 'comp_infy', 'NSE',
+            'https://nsearchives.nseindia.com/corporate/Infosys_23102026160704_BM_Outcome_Oct232026_1.pdf',
+            'Infosys_23102026160704_BM_Outcome_Oct232026_1.pdf',
+            'QUARTERLY_FINANCIAL_RESULTS', '2026-10-23', '2026-12-17T14:53:08Z',
+            'FY2027', 'FY2027-Q2', 'BOTH', 'v1',
+            '65e459d2b8bc4ed1e754d15250e209f68db29d06e0b98593c7a023d29b6ef151',
+            'data/processed/corpus/infosys/Infosys_23102026160704_BM_Outcome_Oct232026_1.pdf',
+            195, 'EXTRACTED', NULL
+        )
+        """
+    )
+    conn.commit()
+    migrate_bl02_to_bl02_1(conn)
+    assert get_schema_version(conn) == BL02_1_SCHEMA_VERSION
+
+    for fact_id, span_id, metric_code, heading, notes in facts:
+        conn.execute(
+            """
+            INSERT INTO evidence_spans (
+                span_id, company_id, document_id, page_number, span_kind,
+                section_role, section_heading, verbatim_quote, extraction_method, created_at
+            ) VALUES (?, 'comp_infy', 'doc_infy_q2', 85, 'TABLE_ROW', 'STATUTORY_FINANCIAL_STATEMENT', ?, 'Sample row 100', 'test', '2026-12-18T10:00:00Z')
+            """,
+            (span_id, heading),
+        )
+        conn.execute(
+            """
+            INSERT INTO financial_facts (
+                fact_id, company_id, document_id, evidence_span_id,
+                metric_code, source_metric_label, reporting_basis,
+                financial_year, reporting_period, period_type, period_end,
+                raw_value_text, currency, raw_unit, scale_multiplier,
+                canonical_value_inr, display_value_crores,
+                extraction_method, validation_status, validation_notes, created_at
+            ) VALUES (
+                ?, 'comp_infy', 'doc_infy_q2', ?, ?, 'Line item', 'CONSOLIDATED',
+                'FY2027', 'FY2027-Q2', 'Q', '2026-09-30',
+                '100', 'INR', 'CRORES', '10000000', '1000000000', '100',
+                'test', 'AUTO_VALIDATED', ?, '2026-12-18T10:00:00Z'
+            )
+            """,
+            (fact_id, span_id, metric_code, notes),
+        )
+
+    conn.commit()
+    conn.close()
+
+
+def test_populated_v2_database_migrates_cleanly_to_v3_preserving_facts_and_provenance(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "populated_v2.sqlite3"
+    _build_v2_database_with_facts(
+        db_file,
+        facts=[
+            (
+                "fact_ifrs",
+                "spn_ifrs",
+                "OPERATING_PROFIT_REPORTED",
+                "Consolidated Statement of Comprehensive Income (IFRS – INR)",
+                "IFRS_INR statement; dual-strategy match on column 'Three months ended September 30, 2026'.",
+            ),
+            (
+                "fact_indas",
+                "spn_indas",
+                "REVENUE",
+                "Condensed Consolidated Statement of Profit and Loss (Ind AS)",
+                "IND_AS statement; dual-strategy match on column 'Three months ended September 30, 2026'.",
+            ),
+        ],
+    )
+
+    conn = open_connection(db_file)
+    assert migrate_bl02_1_to_bl04_v3(conn) is True
+    assert get_schema_version(conn) == CURRENT_SCHEMA_VERSION
+    assert conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
+    assert conn.execute("PRAGMA foreign_key_check;").fetchall() == []
+
+    rows = {
+        r["fact_id"]: r["accounting_standard"]
+        for r in conn.execute("SELECT fact_id, accounting_standard FROM financial_facts").fetchall()
+    }
+    assert rows == {"fact_ifrs": "IFRS_INR", "fact_indas": "IND_AS"}
+
+    # Re-running migration or init_schema is idempotent
+    assert migrate_bl02_1_to_bl04_v3(conn) is False
+    init_schema(conn)
+    assert get_schema_version(conn) == CURRENT_SCHEMA_VERSION
+    conn.close()
+
+
+def test_v2_to_v3_aborts_and_rolls_back_on_unclassifiable_or_contradictory_accounting_standard(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "unclassifiable_v2.sqlite3"
+    _build_v2_database_with_facts(
+        db_file,
+        facts=[
+            (
+                "fact_valid_indas",
+                "spn_ok",
+                "REVENUE",
+                "Condensed Consolidated Statement of Profit and Loss (Ind AS)",
+                "IND_AS statement; dual-strategy match.",
+            ),
+            (
+                "fact_missing_std",
+                "spn_missing",
+                "PAT",
+                "Summary Financials",
+                None,
+            ),
+            (
+                "fact_contradictory_std",
+                "spn_contra",
+                "OTHER_INCOME",
+                "Condensed Consolidated Statement (Ind AS)",
+                "IFRS_INR statement; conflicting manual note.",
+            ),
+        ],
+    )
+
+    conn = open_connection(db_file)
+    with pytest.raises(SchemaMigrationError) as exc_info:
+        migrate_bl02_1_to_bl04_v3(conn)
+
+    err_msg = str(exc_info.value)
+    assert "fact_missing_std" in err_msg
+    assert "fact_contradictory_std" in err_msg
+    assert "fact_valid_indas" not in err_msg
+
+    # Complete rollback: v2 schema, version=2, foreign_keys restored, zero temp tables
+    assert get_schema_version(conn) == BL02_1_SCHEMA_VERSION
+    assert conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
+    assert not conn.in_transaction
+    assert "accounting_standard" not in {
+        r[1] for r in conn.execute("PRAGMA table_info(financial_facts);").fetchall()
+    }
+    assert conn.execute("SELECT COUNT(*) FROM financial_facts").fetchone()[0] == 3
+    assert conn.execute("PRAGMA foreign_key_check;").fetchall() == []
+    conn.close()
+
+
+def test_v3_migration_rejects_active_caller_transaction_without_commit_or_rollback(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "active_tx_v2.sqlite3"
+    _build_v2_database_with_facts(
+        db_file,
+        facts=[
+            (
+                "fact_initial",
+                "spn_initial",
+                "REVENUE",
+                "Condensed Consolidated Statement of Profit and Loss (Ind AS)",
+                "IND_AS statement; dual-strategy match.",
+            )
+        ],
+    )
+
+    conn = sqlite3.connect(str(db_file))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+
+    # Caller opens transaction with uncommitted work
+    conn.execute(
+        "INSERT INTO companies VALUES ('comp_pending', 'Pending Co', 'INE999A01001', 'PEND', '500999', 'IT', 3, 'CONSOLIDATED', '2026-12-18T11:00:00Z')"
+    )
+    assert conn.in_transaction is True
+
+    with pytest.raises(SchemaMigrationError, match="caller transaction is active"):
+        migrate_bl02_1_to_bl04_v3(conn)
+
+    # Caller's transaction, pending insert, schema version, and foreign_keys remain untouched
+    assert conn.in_transaction is True
+    assert get_schema_version(conn) == BL02_1_SCHEMA_VERSION
+    assert conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM companies WHERE company_id = 'comp_pending'"
+        ).fetchone()[0]
+        == 1
+    )
+
+    # Caller rolls back their own pending change (migration never committed it)
+    conn.rollback()
+    assert conn.in_transaction is False
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM companies WHERE company_id = 'comp_pending'"
+        ).fetchone()[0]
+        == 0
+    )
+
+    # Retry succeeds cleanly once caller has closed their transaction
+    assert migrate_bl02_1_to_bl04_v3(conn) is True
+    assert get_schema_version(conn) == CURRENT_SCHEMA_VERSION
+    conn.close()
+
+
+@pytest.mark.parametrize("initial_fk", [0, 1])
+def test_v3_migration_preserves_initial_foreign_keys_state_on_success_and_rollback(
+    tmp_path: Path,
+    initial_fk: int,
+) -> None:
+    # 1. Success path preserves initial_fk (both 0 and 1)
+    ok_db = tmp_path / f"fk_{initial_fk}_ok.sqlite3"
+    _build_v2_database_with_facts(
+        ok_db,
+        facts=[
+            (
+                "fact_ok",
+                "spn_ok",
+                "REVENUE",
+                "Condensed Consolidated Statement (Ind AS)",
+                "IND_AS statement; dual-strategy match.",
+            )
+        ],
+    )
+    conn_ok = sqlite3.connect(str(ok_db))
+    conn_ok.row_factory = sqlite3.Row
+    conn_ok.execute(f"PRAGMA foreign_keys = {'ON' if initial_fk else 'OFF'};")
+    assert int(conn_ok.execute("PRAGMA foreign_keys;").fetchone()[0]) == initial_fk
+
+    assert migrate_bl02_1_to_bl04_v3(conn_ok) is True
+    assert get_schema_version(conn_ok) == CURRENT_SCHEMA_VERSION
+    assert int(conn_ok.execute("PRAGMA foreign_keys;").fetchone()[0]) == initial_fk
+    conn_ok.close()
+
+    # 2. Failure rollback path (pre-existing calculated_metrics rows abort inside BEGIN IMMEDIATE)
+    fail_db = tmp_path / f"fk_{initial_fk}_fail.sqlite3"
+    _build_v2_database_with_facts(
+        fail_db,
+        facts=[
+            (
+                "fact_ok",
+                "spn_ok",
+                "REVENUE",
+                "Condensed Consolidated Statement (Ind AS)",
+                "IND_AS statement; dual-strategy match.",
+            )
+        ],
+    )
+    seed_conn = open_connection(fail_db)
+    seed_conn.execute(
+        """
+        INSERT INTO calculated_metrics VALUES (
+            'calc_legacy', 'comp_infy', 'CONSOLIDATED', 'OPERATING_MARGIN_PCT',
+            'legacy', 'FY2027-Q2', NULL, 'x/y', 'COMPUTED', '20.0', 'PERCENT', '2026-12-18T10:00:00Z'
+        )
+        """
+    )
+    seed_conn.commit()
+    seed_conn.close()
+
+    conn_fail = sqlite3.connect(str(fail_db))
+    conn_fail.row_factory = sqlite3.Row
+    conn_fail.execute(f"PRAGMA foreign_keys = {'ON' if initial_fk else 'OFF'};")
+
+    with pytest.raises(SchemaMigrationError, match="pre-existing calculated_metrics"):
+        migrate_bl02_1_to_bl04_v3(conn_fail)
+
+    assert not conn_fail.in_transaction
+    assert get_schema_version(conn_fail) == BL02_1_SCHEMA_VERSION
+    assert int(conn_fail.execute("PRAGMA foreign_keys;").fetchone()[0]) == initial_fk
+    assert "accounting_standard" not in {
+        r[1] for r in conn_fail.execute("PRAGMA table_info(financial_facts);").fetchall()
+    }
+    conn_fail.close()
+
+
+def test_v3_migration_cleanup_failure_does_not_mask_original_exception(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_file = tmp_path / "mask_test.sqlite3"
+    _build_v2_database_with_facts(
+        db_file,
+        facts=[
+            (
+                "fact_ok",
+                "spn_ok",
+                "REVENUE",
+                "Condensed Consolidated Statement (Ind AS)",
+                "IND_AS statement; dual-strategy match.",
+            )
+        ],
+    )
+    seed = open_connection(db_file)
+    seed.execute(
+        """
+        INSERT INTO calculated_metrics VALUES (
+            'calc_legacy', 'comp_infy', 'CONSOLIDATED', 'OPERATING_MARGIN_PCT',
+            'legacy', 'FY2027-Q2', NULL, 'x/y', 'COMPUTED', '20.0', 'PERCENT', '2026-12-18T10:00:00Z'
+        )
+        """
+    )
+    seed.commit()
+    seed.close()
+
+    class _MaskCheckConn:
+        """Proxy failing PRAGMA foreign_keys restoration inside cleanup to test exception preservation."""
+
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+            self._off_done = False
+
+        @property
+        def in_transaction(self) -> bool:
+            return self._inner.in_transaction
+
+        def execute(self, sql: str, *args, **kwargs):
+            if sql.strip().upper() == "PRAGMA FOREIGN_KEYS = OFF;":
+                self._off_done = True
+            elif self._off_done and sql.strip().upper().startswith("PRAGMA FOREIGN_KEYS = ON"):
+                raise RuntimeError("Simulated cleanup failure during PRAGMA foreign_keys restore")
+            return self._inner.execute(sql, *args, **kwargs)
+
+    inner_conn = open_connection(db_file)
+    proxy = _MaskCheckConn(inner_conn)
+
+    with pytest.raises(SchemaMigrationError, match="pre-existing calculated_metrics") as exc_info:
+        migrate_bl02_1_to_bl04_v3(proxy)  # type: ignore[arg-type]
+
+    assert any("PRAGMA foreign_keys=ON" in note for note in getattr(exc_info.value, "__notes__", []))
+    assert get_schema_version(inner_conn) == BL02_1_SCHEMA_VERSION
+    inner_conn.close()

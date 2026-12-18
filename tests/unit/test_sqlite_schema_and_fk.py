@@ -231,6 +231,7 @@ def test_foreign_keys_reject_orphaned_documents_spans_and_facts(
             evidence_span_id="span_does_not_exist",
             metric_code="REVENUE",
             source_metric_label="Revenue from operations",
+            accounting_standard="IND_AS",
             reporting_basis="CONSOLIDATED",
             financial_year="FY2027",
             reporting_period="FY2027-Q2",
@@ -271,14 +272,14 @@ def test_direct_sql_rejects_cross_company_and_cross_document_provenance_violatio
             """
             INSERT INTO financial_facts (
                 fact_id, company_id, document_id, evidence_span_id,
-                metric_code, source_metric_label, reporting_basis,
+                metric_code, source_metric_label, accounting_standard, reporting_basis,
                 financial_year, reporting_period, period_type, period_end,
                 raw_value_text, currency, raw_unit, scale_multiplier,
                 canonical_value_inr, display_value_crores,
                 extraction_method, validation_status, created_at
             ) VALUES (
                 'fact_bad_doc_company', 'comp_lt', 'doc_infy_q2_fy27', 'span_infy_q2_rev',
-                'REVENUE', 'Revenue from operations', 'CONSOLIDATED',
+                'REVENUE', 'Revenue from operations', 'IND_AS', 'CONSOLIDATED',
                 'FY2027', 'FY2027-Q2', 'Q', '2026-09-30',
                 '49,244', 'INR', 'CRORES', '10000000', '492440000000', '49244',
                 'raw-sql-attack', 'AUTO_VALIDATED', '2026-12-17T16:00:00Z'
@@ -292,14 +293,14 @@ def test_direct_sql_rejects_cross_company_and_cross_document_provenance_violatio
             """
             INSERT INTO financial_facts (
                 fact_id, company_id, document_id, evidence_span_id,
-                metric_code, source_metric_label, reporting_basis,
+                metric_code, source_metric_label, accounting_standard, reporting_basis,
                 financial_year, reporting_period, period_type, period_end,
                 raw_value_text, currency, raw_unit, scale_multiplier,
                 canonical_value_inr, display_value_crores,
                 extraction_method, validation_status, created_at
             ) VALUES (
                 'fact_cross_doc_same_co', 'comp_infy', 'doc_infy_q1_fy27', 'span_infy_q2_rev',
-                'REVENUE', 'Revenue from operations', 'CONSOLIDATED',
+                'REVENUE', 'Revenue from operations', 'IND_AS', 'CONSOLIDATED',
                 'FY2027', 'FY2027-Q1', 'Q', '2026-06-30',
                 '49,244', 'INR', 'CRORES', '10000000', '492440000000', '49244',
                 'raw-sql-attack', 'AUTO_VALIDATED', '2026-12-17T16:00:00Z'
@@ -313,14 +314,14 @@ def test_direct_sql_rejects_cross_company_and_cross_document_provenance_violatio
             """
             INSERT INTO financial_facts (
                 fact_id, company_id, document_id, evidence_span_id,
-                metric_code, source_metric_label, reporting_basis,
+                metric_code, source_metric_label, accounting_standard, reporting_basis,
                 financial_year, reporting_period, period_type, period_end,
                 raw_value_text, currency, raw_unit, scale_multiplier,
                 canonical_value_inr, display_value_crores,
                 extraction_method, validation_status, created_at
             ) VALUES (
                 'fact_cross_company_span', 'comp_infy', 'doc_infy_q2_fy27', 'span_lt_q2_fin_fs',
-                'FINANCE_COSTS_FINANCIAL_SERVICES', 'Finance cost FS', 'CONSOLIDATED',
+                'FINANCE_COSTS_FINANCIAL_SERVICES', 'Finance cost FS', 'IND_AS', 'CONSOLIDATED',
                 'FY2027', 'FY2027-Q2', 'Q', '2026-09-30',
                 '1,620.15', 'INR', 'CRORES', '10000000', '16201500000', '1620.15',
                 'raw-sql-attack', 'AUTO_VALIDATED', '2026-12-17T16:00:00Z'
@@ -353,6 +354,7 @@ def test_approved_reported_component_metric_codes_accepted_and_invalid_rejected(
         evidence_span_id="span_infy_q2_rev",
         metric_code="OTHER_INCOME",
         source_metric_label="Other income, net",
+        accounting_standard="IND_AS",
         reporting_basis="CONSOLIDATED",
         financial_year="FY2027",
         reporting_period="FY2027-Q2",
@@ -374,6 +376,7 @@ def test_approved_reported_component_metric_codes_accepted_and_invalid_rejected(
         evidence_span_id="span_lt_q2_fin_fs",
         metric_code="FINANCE_COSTS_FINANCIAL_SERVICES",
         source_metric_label="Finance cost of financial services business and finance lease activity",
+        accounting_standard="IND_AS",
         reporting_basis="CONSOLIDATED",
         financial_year="FY2027",
         reporting_period="FY2027-Q2",
@@ -402,6 +405,7 @@ def test_approved_reported_component_metric_codes_accepted_and_invalid_rejected(
             evidence_span_id="span_lt_q2_fin_fs",
             metric_code="ASSUMED_UNIVERSAL_EBITDA",
             source_metric_label="Assumed EBITDA",
+            accounting_standard="IND_AS",
             reporting_basis="CONSOLIDATED",
             financial_year="FY2027",
             reporting_period="FY2027-Q2",
@@ -427,6 +431,7 @@ def test_on_delete_restrict_prevents_provenance_destruction(
         evidence_span_id="span_infy_q2_rev",
         metric_code="REVENUE",
         source_metric_label="Revenue from operations",
+        accounting_standard="IND_AS",
         reporting_basis="CONSOLIDATED",
         financial_year="FY2027",
         reporting_period="FY2027-Q2",

@@ -1,19 +1,26 @@
 # Copyright (c) 2026 Bazaar Lens. All Rights Reserved.
-"""Deterministic SQLite schema migrations tracked via PRAGMA user_version (BL-02.1).
+"""Deterministic SQLite schema migrations tracked via PRAGMA user_version (BL-02.1 & BL-04 v3).
 
 Because SQLite ALTER TABLE cannot add composite UNIQUE/FOREIGN KEY constraints or
-modify CHECK constraints in place, upgrading an existing BL-02 database to BL-02.1
-uses SQLite's standard transactional table-rebuild procedure followed by
-PRAGMA foreign_key_check verification and an FTS5 index rebuild.
+modify CHECK constraints in place, schema upgrades use SQLite's transactional
+table-rebuild procedure with active-transaction guards, PRAGMA foreign_keys
+preservation, PRAGMA foreign_key_check verification, and deterministic backfills.
 """
 
 from __future__ import annotations
 
+import re
 import sqlite3
 
 from app.core.section_classification import extract_legacy_bl02_section_role
 
-CURRENT_SCHEMA_VERSION = 2
+BL02_1_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
+
+_IFRS_NOTE_RE = re.compile(r"^IFRS_INR(?:\b|\s|;|$)", re.IGNORECASE)
+_INDAS_NOTE_RE = re.compile(r"^IND_AS(?:\b|\s|;|$)", re.IGNORECASE)
+_IFRS_HEADING_RE = re.compile(r"IFRS\s*[\u2013-]\s*INR|\bIFRS_INR\b|\(IFRS", re.IGNORECASE)
+_INDAS_HEADING_RE = re.compile(r"\(Ind\s+AS\)|\bIND_AS\b|\bInd\s+AS\b", re.IGNORECASE)
 
 
 class SchemaMigrationError(RuntimeError):
@@ -37,17 +44,92 @@ def get_schema_version(conn: sqlite3.Connection) -> int:
     return int(conn.execute("PRAGMA user_version;").fetchone()[0])
 
 
-def migrate_bl02_to_bl02_1(conn: sqlite3.Connection) -> bool:
-    """Upgrade an existing BL-02 database in place to BL-02.1.
+def classify_legacy_fact_accounting_standard(
+    validation_notes: str | None,
+    section_heading: str | None,
+) -> str | None:
+    """Deterministically classify a legacy v2 financial fact into 'IFRS_INR' or 'IND_AS'.
 
-    Returns True if migration was executed, False if already at BL-02.1.
+    Returns None when markers are absent, generic, or contradictory rather than guessing.
     """
-    if get_schema_version(conn) >= CURRENT_SCHEMA_VERSION:
+    notes = (validation_notes or "").strip()
+    heading = (section_heading or "").strip()
+
+    has_ifrs = bool(_IFRS_NOTE_RE.match(notes) or _IFRS_HEADING_RE.search(heading))
+    has_indas = bool(_INDAS_NOTE_RE.match(notes) or _INDAS_HEADING_RE.search(heading))
+
+    if has_ifrs and not has_indas:
+        return "IFRS_INR"
+    if has_indas and not has_ifrs:
+        return "IND_AS"
+    return None
+
+
+def _classify_v2_facts_snapshot(conn: sqlite3.Connection) -> dict[str, str]:
+    """Classify all existing v2 financial_facts rows deterministically or abort with fact_ids."""
+    rows = conn.execute(
+        """
+        SELECT ff.fact_id, ff.validation_notes, es.section_heading
+        FROM financial_facts AS ff
+        JOIN evidence_spans AS es ON es.span_id = ff.evidence_span_id
+        ORDER BY ff.fact_id ASC
+        """
+    ).fetchall()
+
+    classified: dict[str, str] = {}
+    unclassifiable: list[str] = []
+    for row in rows:
+        std = classify_legacy_fact_accounting_standard(
+            row["validation_notes"], row["section_heading"]
+        )
+        if std is None:
+            unclassifiable.append(str(row["fact_id"]))
+        else:
+            classified[str(row["fact_id"])] = std
+
+    if unclassifiable:
+        raise SchemaMigrationError(
+            "Cannot deterministically classify accounting_standard during v2 -> v3 migration "
+            f"for fact_id(s): {unclassifiable}. Aborting without modifying database."
+        )
+    return classified
+
+
+def _restore_foreign_keys(
+    conn: sqlite3.Connection,
+    original_fk: int,
+    migration_exc: BaseException | None,
+) -> None:
+    """Restore PRAGMA foreign_keys outside a transaction without masking migration failures."""
+    target_state = "ON" if original_fk else "OFF"
+    try:
+        conn.execute(f"PRAGMA foreign_keys = {target_state};")
+    except Exception as fk_exc:
+        if migration_exc is not None:
+            migration_exc.add_note(
+                f"Cleanup warning: failed to restore PRAGMA foreign_keys={target_state}: {fk_exc!r}"
+            )
+        else:
+            raise
+
+
+def migrate_bl02_to_bl02_1(conn: sqlite3.Connection) -> bool:
+    """Upgrade an existing BL-02 database in place to BL-02.1 (user_version=2).
+
+    Returns True if migration was executed, False if already at >= BL-02.1.
+    """
+    if conn.in_transaction:
+        raise SchemaMigrationError(
+            "Cannot run BL-02 -> BL-02.1 migration while a caller transaction is active; "
+            "explicitly commit or roll back before retrying."
+        )
+
+    if get_schema_version(conn) >= BL02_1_SCHEMA_VERSION:
         return False
 
     if not _table_exists(conn, "companies"):
         raise SchemaMigrationError(
-            "Cannot migrate empty database; call init_schema() to initialize fresh BL-02.1 schema."
+            "Cannot migrate empty database; call init_schema() to initialize fresh schema."
         )
 
     if "section_role" in _column_names(conn, "evidence_spans"):
@@ -57,14 +139,10 @@ def migrate_bl02_to_bl02_1(conn: sqlite3.Connection) -> bool:
             raise SchemaMigrationError(
                 f"Existing database failed PRAGMA foreign_key_check: {fk_errors!r}"
             )
-        conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION};")
+        conn.execute(f"PRAGMA user_version = {BL02_1_SCHEMA_VERSION};")
         return False
 
-    # Commit any pending transaction before toggling PRAGMA foreign_keys
-    if conn.in_transaction:
-        conn.commit()
-
-    # Load legacy evidence_spans rows before rebuilding table
+    # Load legacy evidence_spans rows before toggling PRAGMA foreign_keys
     legacy_spans = conn.execute(
         """
         SELECT
@@ -76,7 +154,9 @@ def migrate_bl02_to_bl02_1(conn: sqlite3.Connection) -> bool:
         """
     ).fetchall()
 
+    original_fk = int(conn.execute("PRAGMA foreign_keys;").fetchone()[0])
     conn.execute("PRAGMA foreign_keys = OFF;")
+    migration_exc: BaseException | None = None
     try:
         conn.execute("BEGIN IMMEDIATE;")
 
@@ -343,12 +423,310 @@ def migrate_bl02_to_bl02_1(conn: sqlite3.Connection) -> bool:
                 f"BL-02 -> BL-02.1 migration aborted due to provenance FK violations: {details}"
             )
 
+        conn.execute(f"PRAGMA user_version = {BL02_1_SCHEMA_VERSION};")
+        conn.execute("COMMIT;")
+        return True
+    except BaseException as exc:
+        migration_exc = exc
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+        except Exception as rb_exc:
+            exc.add_note(f"Cleanup warning: rollback failed: {rb_exc!r}")
+        raise
+    finally:
+        _restore_foreign_keys(conn, original_fk, migration_exc)
+
+
+def migrate_bl02_1_to_bl04_v3(conn: sqlite3.Connection) -> bool:
+    """Upgrade a BL-02.1 database (or chained BL-02 DB) in place to BL-04 v3 (user_version=3).
+
+    Enforces:
+    - Immediate rejection if conn.in_transaction is True (never commits caller work).
+    - Deterministic accounting_standard classification both pre-flight and inside BEGIN IMMEDIATE.
+    - Preservation of all existing financial facts, spans, documents, FTS5, and provenance FKs.
+    - PRAGMA foreign_keys capture before transaction and guaranteed restoration without masking errors.
+    """
+    # 1. Active caller transaction guard as the very first operation
+    if conn.in_transaction:
+        raise SchemaMigrationError(
+            "Cannot run BL-04 v3 migration while a caller transaction is active; "
+            "explicitly commit or roll back before retrying."
+        )
+
+    current_ver = get_schema_version(conn)
+    if current_ver >= CURRENT_SCHEMA_VERSION:
+        return False
+
+    if not _table_exists(conn, "companies"):
+        raise SchemaMigrationError(
+            "Cannot migrate empty database; call init_schema() to initialize fresh v3 schema."
+        )
+
+    # Chain BL-02 -> BL-02.1 first when starting from legacy v0/v1
+    if current_ver < BL02_1_SCHEMA_VERSION:
+        migrate_bl02_to_bl02_1(conn)
+        if conn.in_transaction:
+            raise SchemaMigrationError("Chained v1 -> v2 migration left transaction open.")
+
+    if "accounting_standard" in _column_names(conn, "financial_facts"):
+        fk_errors = conn.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_errors:
+            raise SchemaMigrationError(
+                f"Existing database failed PRAGMA foreign_key_check: {fk_errors!r}"
+            )
+        conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION};")
+        return False
+
+    # 2. Read-only pre-flight classification before altering connection state
+    _classify_v2_facts_snapshot(conn)
+
+    # 3. Capture caller foreign_keys setting and disable outside any transaction
+    original_fk = int(conn.execute("PRAGMA foreign_keys;").fetchone()[0])
+    conn.execute("PRAGMA foreign_keys = OFF;")
+    migration_exc: BaseException | None = None
+    try:
+        # 4. Execute transactional table rebuild
+        conn.execute("BEGIN IMMEDIATE;")
+
+        # Repeat accounting_standard classification inside BEGIN IMMEDIATE for snapshot consistency
+        classified_map = _classify_v2_facts_snapshot(conn)
+
+        legacy_calc_count = int(
+            conn.execute("SELECT COUNT(*) FROM calculated_metrics").fetchone()[0]
+        )
+        if legacy_calc_count > 0:
+            raise SchemaMigrationError(
+                f"Cannot auto-migrate {legacy_calc_count} pre-existing calculated_metrics rows "
+                "lacking formula_version and accounting_basis."
+            )
+
+        pre_counts = {
+            tbl: int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+            for tbl in ("companies", "source_documents", "evidence_spans", "financial_facts")
+        }
+
+        existing_facts = conn.execute(
+            """
+            SELECT
+                fact_id, company_id, document_id, evidence_span_id,
+                metric_code, source_metric_label, reporting_basis,
+                financial_year, reporting_period, period_type, period_end,
+                raw_value_text, currency, raw_unit, scale_multiplier,
+                canonical_value_inr, display_value_crores,
+                extraction_method, validation_status, validation_notes, created_at
+            FROM financial_facts
+            ORDER BY rowid ASC
+            """
+        ).fetchall()
+
+        conn.execute(
+            """
+            CREATE TABLE financial_facts__bl04_v3 (
+                fact_id                 TEXT PRIMARY KEY,
+                company_id              TEXT NOT NULL REFERENCES companies(company_id) ON DELETE RESTRICT,
+                document_id             TEXT NOT NULL REFERENCES source_documents(document_id) ON DELETE RESTRICT,
+                evidence_span_id        TEXT NOT NULL REFERENCES evidence_spans(span_id) ON DELETE RESTRICT,
+                metric_code             TEXT NOT NULL
+                                        CHECK (metric_code IN (
+                                            'REVENUE',
+                                            'OPERATING_PROFIT_REPORTED',
+                                            'EBITDA_REPORTED',
+                                            'PBT_BEFORE_EXCEPTIONAL',
+                                            'OTHER_INCOME',
+                                            'FINANCE_COSTS',
+                                            'FINANCE_COSTS_FINANCIAL_SERVICES',
+                                            'DEPRECIATION_AMORTISATION',
+                                            'PAT'
+                                        )),
+                source_metric_label     TEXT NOT NULL,
+                accounting_standard     TEXT NOT NULL
+                                        CHECK (accounting_standard IN ('IND_AS', 'IFRS_INR')),
+                reporting_basis         TEXT NOT NULL
+                                        CHECK (reporting_basis IN ('CONSOLIDATED', 'STANDALONE')),
+                financial_year          TEXT NOT NULL,
+                reporting_period        TEXT NOT NULL,
+                period_type             TEXT NOT NULL CHECK (period_type IN ('Q', 'FY')),
+                period_end              TEXT NOT NULL,
+                raw_value_text          TEXT NOT NULL,
+                currency                TEXT NOT NULL DEFAULT 'INR',
+                raw_unit                TEXT NOT NULL
+                                        CHECK (raw_unit IN ('CRORES', 'LAKHS', 'MILLIONS', 'BILLIONS', 'THOUSANDS', 'ABSOLUTE')),
+                scale_multiplier        TEXT NOT NULL,
+                canonical_value_inr     TEXT NOT NULL,
+                display_value_crores    TEXT NOT NULL,
+                extraction_method       TEXT NOT NULL,
+                validation_status       TEXT NOT NULL
+                                        CHECK (validation_status IN ('AUTO_VALIDATED', 'NEEDS_HUMAN_REVIEW', 'HUMAN_VERIFIED', 'REJECTED')),
+                validation_notes        TEXT,
+                created_at              TEXT NOT NULL,
+                UNIQUE (fact_id, company_id, reporting_basis),
+                FOREIGN KEY (document_id, company_id)
+                    REFERENCES source_documents(document_id, company_id) ON DELETE RESTRICT,
+                FOREIGN KEY (evidence_span_id, document_id, company_id)
+                    REFERENCES evidence_spans(span_id, document_id, company_id) ON DELETE RESTRICT
+            ) STRICT;
+            """
+        )
+
+        for row in existing_facts:
+            fact_id = str(row["fact_id"])
+            acc_std = classified_map[fact_id]
+            conn.execute(
+                """
+                INSERT INTO financial_facts__bl04_v3 (
+                    fact_id, company_id, document_id, evidence_span_id,
+                    metric_code, source_metric_label, accounting_standard, reporting_basis,
+                    financial_year, reporting_period, period_type, period_end,
+                    raw_value_text, currency, raw_unit, scale_multiplier,
+                    canonical_value_inr, display_value_crores,
+                    extraction_method, validation_status, validation_notes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["fact_id"],
+                    row["company_id"],
+                    row["document_id"],
+                    row["evidence_span_id"],
+                    row["metric_code"],
+                    row["source_metric_label"],
+                    acc_std,
+                    row["reporting_basis"],
+                    row["financial_year"],
+                    row["reporting_period"],
+                    row["period_type"],
+                    row["period_end"],
+                    row["raw_value_text"],
+                    row["currency"],
+                    row["raw_unit"],
+                    row["scale_multiplier"],
+                    row["canonical_value_inr"],
+                    row["display_value_crores"],
+                    row["extraction_method"],
+                    row["validation_status"],
+                    row["validation_notes"],
+                    row["created_at"],
+                ),
+            )
+
+        conn.execute("DROP TABLE financial_facts;")
+        conn.execute("ALTER TABLE financial_facts__bl04_v3 RENAME TO financial_facts;")
+        conn.execute(
+            """
+            CREATE INDEX idx_facts_series
+                ON financial_facts(company_id, reporting_basis, metric_code, reporting_period);
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX idx_facts_series_std
+                ON financial_facts(company_id, reporting_basis, accounting_standard, metric_code, reporting_period);
+            """
+        )
+
+        # Rebuild calculated_metric_inputs and calculated_metrics with identity & composite FKs
+        conn.execute("DROP TABLE calculated_metric_inputs;")
+        conn.execute("DROP TABLE calculated_metrics;")
+        conn.execute(
+            """
+            CREATE TABLE calculated_metrics (
+                calc_id                 TEXT PRIMARY KEY,
+                company_id              TEXT NOT NULL REFERENCES companies(company_id) ON DELETE RESTRICT,
+                reporting_basis         TEXT NOT NULL CHECK (reporting_basis IN ('CONSOLIDATED', 'STANDALONE')),
+                accounting_basis        TEXT NOT NULL CHECK (accounting_basis IN ('IFRS_INR', 'IND_AS', 'CROSS_STANDARD')),
+                calc_metric_code        TEXT NOT NULL
+                                        CHECK (calc_metric_code IN (
+                                            'EBITDA_DERIVED',
+                                            'OPERATING_PROFIT_DERIVED',
+                                            'OPERATING_MARGIN_PCT',
+                                            'REVENUE_YOY_PCT',
+                                            'REVENUE_QOQ_PCT',
+                                            'OP_PROFIT_YOY_PCT',
+                                            'OP_PROFIT_QOQ_PCT',
+                                            'PAT_YOY_PCT',
+                                            'PAT_QOQ_PCT',
+                                            'OP_MARGIN_YOY_BPS',
+                                            'OP_MARGIN_QOQ_BPS'
+                                        )),
+                formula_version         TEXT NOT NULL,
+                metric_definition_note  TEXT NOT NULL,
+                reporting_period        TEXT NOT NULL,
+                comparison_period       TEXT,
+                formula_expression      TEXT NOT NULL,
+                computation_status      TEXT NOT NULL
+                                        CHECK (computation_status IN (
+                                            'COMPUTED',
+                                            'NOT_COMPARABLE_MISSING_PERIOD',
+                                            'NOT_APPLICABLE_NON_POSITIVE_BASE',
+                                            'DEFINITION_MISMATCH',
+                                            'CONFLICTING_INPUTS',
+                                            'UNVALIDATED_INPUT'
+                                        )),
+                output_value            TEXT,
+                output_unit             TEXT NOT NULL CHECK (output_unit IN ('INR_CRORES', 'PERCENT', 'BPS')),
+                computed_at             TEXT NOT NULL,
+                UNIQUE (calc_id, company_id, reporting_basis)
+            ) STRICT;
+            """
+        )
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX idx_calc_metrics_identity
+                ON calculated_metrics(
+                    company_id,
+                    reporting_basis,
+                    accounting_basis,
+                    calc_metric_code,
+                    formula_version,
+                    reporting_period,
+                    COALESCE(comparison_period, '')
+                );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE calculated_metric_inputs (
+                calc_id                 TEXT NOT NULL REFERENCES calculated_metrics(calc_id) ON DELETE RESTRICT,
+                input_role              TEXT NOT NULL,
+                fact_id                 TEXT NOT NULL REFERENCES financial_facts(fact_id) ON DELETE RESTRICT,
+                company_id              TEXT NOT NULL REFERENCES companies(company_id) ON DELETE RESTRICT,
+                reporting_basis         TEXT NOT NULL CHECK (reporting_basis IN ('CONSOLIDATED', 'STANDALONE')),
+                PRIMARY KEY (calc_id, input_role),
+                FOREIGN KEY (calc_id, company_id, reporting_basis)
+                    REFERENCES calculated_metrics(calc_id, company_id, reporting_basis) ON DELETE RESTRICT,
+                FOREIGN KEY (fact_id, company_id, reporting_basis)
+                    REFERENCES financial_facts(fact_id, company_id, reporting_basis) ON DELETE RESTRICT
+            ) STRICT;
+            """
+        )
+
+        # Verify row preservation and 100% FK integrity before commit
+        post_counts = {
+            tbl: int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+            for tbl in ("companies", "source_documents", "evidence_spans", "financial_facts")
+        }
+        if post_counts != pre_counts:
+            raise SchemaMigrationError(
+                f"v2 -> v3 migration aborted due to row count mismatch: pre={pre_counts}, post={post_counts}"
+            )
+
+        fk_violations = conn.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_violations:
+            details = [tuple(v) for v in fk_violations]
+            raise SchemaMigrationError(
+                f"BL-02.1 -> BL-04 v3 migration aborted due to provenance FK violations: {details}"
+            )
+
         conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION};")
         conn.execute("COMMIT;")
         return True
-    except Exception:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK;")
+    except BaseException as exc:
+        migration_exc = exc
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+        except Exception as rb_exc:
+            exc.add_note(f"Cleanup warning: rollback failed: {rb_exc!r}")
         raise
     finally:
-        conn.execute("PRAGMA foreign_keys = ON;")
+        _restore_foreign_keys(conn, original_fk, migration_exc)

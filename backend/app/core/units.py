@@ -19,11 +19,13 @@ class RawMonetaryUnit(StrEnum):
     LAKHS = "LAKHS"
     MILLIONS = "MILLIONS"
     BILLIONS = "BILLIONS"
+    THOUSANDS = "THOUSANDS"
     ABSOLUTE = "ABSOLUTE"
 
 
 UNIT_SCALE_MULTIPLIERS: dict[RawMonetaryUnit, Decimal] = {
     RawMonetaryUnit.ABSOLUTE: Decimal("1"),
+    RawMonetaryUnit.THOUSANDS: Decimal("1000"),
     RawMonetaryUnit.LAKHS: Decimal("100000"),
     RawMonetaryUnit.MILLIONS: Decimal("1000000"),
     RawMonetaryUnit.CRORES: Decimal("10000000"),
@@ -102,6 +104,8 @@ def parse_unit_header(header_text: str) -> RawMonetaryUnit:
         matched.append(RawMonetaryUnit.CRORES)
     if re.search(r"\b(?:lakhs?|lacs?)\b", lowered):
         matched.append(RawMonetaryUnit.LAKHS)
+    if re.search(r"\bthousands?\b", lowered):
+        matched.append(RawMonetaryUnit.THOUSANDS)
     if re.search(r"\b(?:billions?|bn\.?)\b", lowered):
         matched.append(RawMonetaryUnit.BILLIONS)
     if re.search(r"\b(?:millions?|mn\.?)\b", lowered):

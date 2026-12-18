@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Bazaar Lens. All Rights Reserved.
--- Bazaar Lens v0.1 Minimal SQLite Schema (BL-02.1: WAL + STRICT + FTS5 + Composite Provenance FKs)
+-- Bazaar Lens v0.1 Minimal SQLite Schema (BL-04 / v3: WAL + STRICT + FTS5 + Composite Provenance FKs + Engine Identity)
 -- Physical table count: 9 physical STRICT relational tables + 1 FTS5 virtual table.
 -- Reference: docs/data/evidence-model.md
 
@@ -136,6 +136,8 @@ CREATE TABLE IF NOT EXISTS financial_facts (
                                 'PAT'
                             )),
     source_metric_label     TEXT NOT NULL,
+    accounting_standard     TEXT NOT NULL
+                            CHECK (accounting_standard IN ('IND_AS', 'IFRS_INR')),
     reporting_basis         TEXT NOT NULL
                             CHECK (reporting_basis IN ('CONSOLIDATED', 'STANDALONE')),
     financial_year          TEXT NOT NULL,
@@ -145,7 +147,7 @@ CREATE TABLE IF NOT EXISTS financial_facts (
     raw_value_text          TEXT NOT NULL,
     currency                TEXT NOT NULL DEFAULT 'INR',
     raw_unit                TEXT NOT NULL
-                            CHECK (raw_unit IN ('CRORES', 'LAKHS', 'MILLIONS', 'BILLIONS', 'ABSOLUTE')),
+                            CHECK (raw_unit IN ('CRORES', 'LAKHS', 'MILLIONS', 'BILLIONS', 'THOUSANDS', 'ABSOLUTE')),
     scale_multiplier        TEXT NOT NULL,
     canonical_value_inr     TEXT NOT NULL,
     display_value_crores    TEXT NOT NULL,
@@ -154,6 +156,7 @@ CREATE TABLE IF NOT EXISTS financial_facts (
                             CHECK (validation_status IN ('AUTO_VALIDATED', 'NEEDS_HUMAN_REVIEW', 'HUMAN_VERIFIED', 'REJECTED')),
     validation_notes        TEXT,
     created_at              TEXT NOT NULL,
+    UNIQUE (fact_id, company_id, reporting_basis),
     FOREIGN KEY (document_id, company_id)
         REFERENCES source_documents(document_id, company_id) ON DELETE RESTRICT,
     FOREIGN KEY (evidence_span_id, document_id, company_id)
@@ -163,11 +166,15 @@ CREATE TABLE IF NOT EXISTS financial_facts (
 CREATE INDEX IF NOT EXISTS idx_facts_series
     ON financial_facts(company_id, reporting_basis, metric_code, reporting_period);
 
+CREATE INDEX IF NOT EXISTS idx_facts_series_std
+    ON financial_facts(company_id, reporting_basis, accounting_standard, metric_code, reporting_period);
+
 -- 5. Deterministic Calculated Metrics
 CREATE TABLE IF NOT EXISTS calculated_metrics (
     calc_id                 TEXT PRIMARY KEY,
     company_id              TEXT NOT NULL REFERENCES companies(company_id) ON DELETE RESTRICT,
     reporting_basis         TEXT NOT NULL CHECK (reporting_basis IN ('CONSOLIDATED', 'STANDALONE')),
+    accounting_basis        TEXT NOT NULL CHECK (accounting_basis IN ('IFRS_INR', 'IND_AS', 'CROSS_STANDARD')),
     calc_metric_code        TEXT NOT NULL
                             CHECK (calc_metric_code IN (
                                 'EBITDA_DERIVED',
@@ -182,6 +189,7 @@ CREATE TABLE IF NOT EXISTS calculated_metrics (
                                 'OP_MARGIN_YOY_BPS',
                                 'OP_MARGIN_QOQ_BPS'
                             )),
+    formula_version         TEXT NOT NULL,
     metric_definition_note  TEXT NOT NULL,
     reporting_period        TEXT NOT NULL,
     comparison_period       TEXT,
@@ -191,19 +199,39 @@ CREATE TABLE IF NOT EXISTS calculated_metrics (
                                 'COMPUTED',
                                 'NOT_COMPARABLE_MISSING_PERIOD',
                                 'NOT_APPLICABLE_NON_POSITIVE_BASE',
-                                'DEFINITION_MISMATCH'
+                                'DEFINITION_MISMATCH',
+                                'CONFLICTING_INPUTS',
+                                'UNVALIDATED_INPUT'
                             )),
     output_value            TEXT,
     output_unit             TEXT NOT NULL CHECK (output_unit IN ('INR_CRORES', 'PERCENT', 'BPS')),
-    computed_at             TEXT NOT NULL
+    computed_at             TEXT NOT NULL,
+    UNIQUE (calc_id, company_id, reporting_basis)
 ) STRICT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_calc_metrics_identity
+    ON calculated_metrics(
+        company_id,
+        reporting_basis,
+        accounting_basis,
+        calc_metric_code,
+        formula_version,
+        reporting_period,
+        COALESCE(comparison_period, '')
+    );
 
 -- 6. Transitive Provenance Links for Calculated Metrics
 CREATE TABLE IF NOT EXISTS calculated_metric_inputs (
     calc_id                 TEXT NOT NULL REFERENCES calculated_metrics(calc_id) ON DELETE RESTRICT,
     input_role              TEXT NOT NULL,
     fact_id                 TEXT NOT NULL REFERENCES financial_facts(fact_id) ON DELETE RESTRICT,
-    PRIMARY KEY (calc_id, input_role)
+    company_id              TEXT NOT NULL REFERENCES companies(company_id) ON DELETE RESTRICT,
+    reporting_basis         TEXT NOT NULL CHECK (reporting_basis IN ('CONSOLIDATED', 'STANDALONE')),
+    PRIMARY KEY (calc_id, input_role),
+    FOREIGN KEY (calc_id, company_id, reporting_basis)
+        REFERENCES calculated_metrics(calc_id, company_id, reporting_basis) ON DELETE RESTRICT,
+    FOREIGN KEY (fact_id, company_id, reporting_basis)
+        REFERENCES financial_facts(fact_id, company_id, reporting_basis) ON DELETE RESTRICT
 ) STRICT;
 
 -- 7. Research Brief Synthesis Runs

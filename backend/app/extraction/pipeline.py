@@ -146,6 +146,7 @@ def ingest_and_extract_infosys_document(
                 metric_code=fact.metric_code,
                 source_metric_label=fact.source_metric_label,
                 reporting_basis=fact.reporting_basis,
+                accounting_standard=fact.accounting_standard,
                 financial_year=fact.financial_year,
                 reporting_period=fact.reporting_period,
                 period_type=fact.period_type,

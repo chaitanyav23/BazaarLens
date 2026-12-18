@@ -54,6 +54,12 @@ def test_billions_and_all_supported_units_convert_deterministically_to_inr() -> 
     assert millions.canonical_value_inr == "5145000000"
     assert millions.display_value_crores == "514.5"
 
+    # Thousands -> INR & Crores (approved in BL-04 v3)
+    thousands = normalise_monetary_value("41,250", RawMonetaryUnit.THOUSANDS)
+    assert thousands.scale_multiplier == "1000"
+    assert thousands.canonical_value_inr == "41250000"
+    assert thousands.display_value_crores == "4.125"
+
     # Parenthetical accounting negative
     neg_cr = normalise_monetary_value("(1,420.50)", RawMonetaryUnit.CRORES)
     assert neg_cr.raw_value_text == "(1,420.50)"
@@ -79,6 +85,7 @@ def test_glyph_tolerant_indian_unit_header_parsing() -> None:
     assert parse_unit_header("(Amount in ₹ bn)") == RawMonetaryUnit.BILLIONS
     assert parse_unit_header("REVENUE (₹ Bn)") == RawMonetaryUnit.BILLIONS
     assert parse_unit_header("₹ in Lakhs") == RawMonetaryUnit.LAKHS
+    assert parse_unit_header("(In ₹ thousands)") == RawMonetaryUnit.THOUSANDS
 
 
 def test_sqlite_schema_persists_billions_fact_preserving_raw_fields(
@@ -136,6 +143,7 @@ def test_sqlite_schema_persists_billions_fact_preserving_raw_fields(
         evidence_span_id="span_lt_p5_rev",
         metric_code="REVENUE",
         source_metric_label="Revenue (Group P&L Construct)",
+        accounting_standard="IND_AS",
         reporting_basis="CONSOLIDATED",
         financial_year="FY2026",
         reporting_period="FY2026-Q4",
@@ -164,16 +172,16 @@ def test_sqlite_schema_persists_billions_fact_preserving_raw_fields(
             """
             INSERT INTO financial_facts (
                 fact_id, company_id, document_id, evidence_span_id,
-                metric_code, source_metric_label, reporting_basis,
+                metric_code, source_metric_label, accounting_standard, reporting_basis,
                 financial_year, reporting_period, period_type, period_end,
                 raw_value_text, currency, raw_unit, scale_multiplier,
                 canonical_value_inr, display_value_crores,
                 extraction_method, validation_status, created_at
             ) VALUES (
                 'fact_bad_unit', 'comp_lt', 'doc_lt_q4_pres', 'span_lt_p5_rev',
-                'REVENUE', 'Revenue', 'CONSOLIDATED',
+                'REVENUE', 'Revenue', 'IND_AS', 'CONSOLIDATED',
                 'FY2026', 'FY2026-Q4', 'Q', '2026-03-31',
-                '10', 'INR', 'THOUSANDS', '1000', '10000', '0.001',
+                '10', 'INR', 'TRILLIONS', '1000000000000', '10000000000000', '1000000',
                 'test', 'AUTO_VALIDATED', '2026-12-17T15:33:00Z'
             )
             """
