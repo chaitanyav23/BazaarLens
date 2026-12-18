@@ -134,11 +134,15 @@ def _seed_two_companies_and_docs(conn: sqlite3.Connection) -> None:
 def test_wal_fk_pragmas_schema_version_and_exact_table_count(db_conn: sqlite3.Connection) -> None:
     journal_mode = db_conn.execute("PRAGMA journal_mode;").fetchone()[0]
     fk_enabled = db_conn.execute("PRAGMA foreign_keys;").fetchone()[0]
+    rt_enabled = db_conn.execute("PRAGMA recursive_triggers;").fetchone()[0]
+    busy_timeout = db_conn.execute("PRAGMA busy_timeout;").fetchone()[0]
     assert journal_mode.lower() == "wal"
     assert fk_enabled == 1
+    assert rt_enabled == 1
+    assert busy_timeout == 10_000
     assert get_schema_version(db_conn) == CURRENT_SCHEMA_VERSION
 
-    # Verify exact 9 physical STRICT relational tables + 1 FTS5 virtual table
+    # Verify exact 14 physical STRICT relational tables + 1 FTS5 virtual table
     rows = db_conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE type = 'table' "
         "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'evidence_spans_fts_%'"
@@ -154,9 +158,14 @@ def test_wal_fk_pragmas_schema_version_and_exact_table_count(db_conn: sqlite3.Co
         "research_runs",
         "generated_claims",
         "claim_evidence_links",
+        "users",
+        "sessions",
+        "processing_jobs",
+        "app_settings",
+        "change_events",
     }
     assert table_names == expected_relational | {"evidence_spans_fts"}
-    assert len(expected_relational) == 9
+    assert len(expected_relational) == 14
 
 
 def test_strict_table_typing_rejects_wrong_column_types(db_conn: sqlite3.Connection) -> None:

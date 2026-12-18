@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from app.core.section_classification import (
@@ -13,6 +14,11 @@ from app.core.section_classification import (
     validate_section_classification,
 )
 from app.core.units import RawMonetaryUnit, normalise_monetary_value
+from app.core.formula_registry import resolve_formula_lineage_id
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table_name});").fetchall()}
 
 
 def insert_company(
@@ -27,7 +33,33 @@ def insert_company(
     fy_end_month: int = 3,
     default_reporting_basis: str = "CONSOLIDATED",
     created_at: str,
+    updated_at: str | None = None,
 ) -> None:
+    if "row_version" in _table_columns(conn, "companies"):
+        eff_updated_at = updated_at if updated_at is not None else created_at
+        conn.execute(
+            """
+            INSERT INTO companies (
+                company_id, legal_name, isin, nse_symbol, bse_scrip_code,
+                sector, fy_end_month, default_reporting_basis, row_version,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                company_id,
+                legal_name,
+                isin,
+                nse_symbol,
+                bse_scrip_code,
+                sector,
+                fy_end_month,
+                default_reporting_basis,
+                created_at,
+                eff_updated_at,
+            ),
+        )
+        return
+
     conn.execute(
         """
         INSERT INTO companies (
@@ -68,8 +100,49 @@ def insert_source_document(
     page_count: int,
     ingestion_status: str = "INGESTED",
     document_version: str = "v1",
+    lifecycle_status: str = "ACTIVE",
+    superseded_by_document_id: str | None = None,
     status_notes: str | None = None,
+    updated_at: str | None = None,
 ) -> None:
+    if "lifecycle_status" in _table_columns(conn, "source_documents"):
+        eff_updated_at = updated_at if updated_at is not None else retrieved_at
+        conn.execute(
+            """
+            INSERT INTO source_documents (
+                document_id, company_id, source_organisation, source_url,
+                original_filename, document_type, published_at, retrieved_at,
+                financial_year, reporting_period, reporting_basis_scope,
+                document_version, sha256_hash, storage_rel_path, page_count,
+                ingestion_status, lifecycle_status, superseded_by_document_id,
+                status_notes, row_version, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+            """,
+            (
+                document_id,
+                company_id,
+                source_organisation,
+                source_url,
+                original_filename,
+                document_type,
+                published_at,
+                retrieved_at,
+                financial_year,
+                reporting_period,
+                reporting_basis_scope,
+                document_version,
+                sha256_hash,
+                storage_rel_path,
+                page_count,
+                ingestion_status,
+                lifecycle_status,
+                superseded_by_document_id,
+                status_notes,
+                eff_updated_at,
+            ),
+        )
+        return
+
     conn.execute(
         """
         INSERT INTO source_documents (
@@ -198,6 +271,7 @@ def insert_financial_fact_with_unit_normalisation(
     created_at: str,
     currency: str = "INR",
     validation_notes: str | None = None,
+    updated_at: str | None = None,
 ) -> None:
     """Normalise monetary unit deterministically to INR while preserving raw text, unit, and accounting standard."""
     norm = normalise_monetary_value(
@@ -205,6 +279,48 @@ def insert_financial_fact_with_unit_normalisation(
         raw_unit=raw_unit,
         currency=currency,
     )
+    if "row_version" in _table_columns(conn, "financial_facts"):
+        eff_updated_at = updated_at if updated_at is not None else created_at
+        conn.execute(
+            """
+            INSERT INTO financial_facts (
+                fact_id, company_id, document_id, evidence_span_id,
+                metric_code, source_metric_label, accounting_standard, reporting_basis,
+                financial_year, reporting_period, period_type, period_end,
+                raw_value_text, currency, raw_unit, scale_multiplier,
+                canonical_value_inr, display_value_crores,
+                extraction_method, validation_status, validation_notes,
+                row_version, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                fact_id,
+                company_id,
+                document_id,
+                evidence_span_id,
+                metric_code,
+                source_metric_label,
+                accounting_standard,
+                reporting_basis,
+                financial_year,
+                reporting_period,
+                period_type,
+                period_end,
+                norm.raw_value_text,
+                norm.currency,
+                norm.raw_unit.value,
+                norm.scale_multiplier,
+                norm.canonical_value_inr,
+                norm.display_value_crores,
+                extraction_method,
+                validation_status,
+                validation_notes,
+                created_at,
+                eff_updated_at,
+            ),
+        )
+        return
+
     conn.execute(
         """
         INSERT INTO financial_facts (
@@ -247,6 +363,25 @@ class CalculatedMetricReferencedError(ValueError):
     """Raised when recalculation attempts to mutate/delete a calc_id referenced by claim_evidence_links."""
 
 
+class CalculationSupersessionError(ValueError):
+    """Raised when atomic calculation supersession or retirement violates identity/lifecycle invariants."""
+
+
+_VALID_RETIREMENT_REASONS = frozenset(
+    {
+        "SOURCE_DOCUMENT_ARCHIVED",
+        "SOURCE_DOCUMENT_SUPERSEDED",
+        "FORMULA_LINEAGE_DEPRECATED",
+        "SUPERSEDED_WITHOUT_REPLACEMENT",
+        "MANUAL_ADMIN_RETIREMENT",
+    }
+)
+
+
+def _canonical_comparison_period_key(comparison_period: str | None) -> str:
+    return "" if comparison_period is None else str(comparison_period)
+
+
 def upsert_calculated_metric_with_inputs(
     conn: sqlite3.Connection,
     *,
@@ -265,16 +400,32 @@ def upsert_calculated_metric_with_inputs(
     output_unit: str,
     computed_at: str,
     inputs: list[tuple[str, str]],
+    formula_lineage_id: str | None = None,
+    calc_revision: int = 1,
 ) -> None:
-    """Persist a deterministic calculated metric and its leaf fact inputs cleanly.
+    """Persist a deterministic ACTIVE calculated metric and its leaf fact inputs cleanly.
 
-    Idempotency targets the full metric identity key:
-    (company_id, reporting_basis, accounting_basis, calc_metric_code,
-     formula_version, reporting_period, COALESCE(comparison_period, '')).
-    Preserves referenced `claim_evidence_links` rows rather than deleting referenced
-    metrics under ON DELETE RESTRICT. Enforces atomic execution via `BEGIN IMMEDIATE`
-    for direct callers or a named `SAVEPOINT` when invoked inside a caller transaction.
+    Idempotency targets the active lineage identity key in v5 databases or the v3/v4
+    formula_version identity key on legacy v3/v4 databases. Preserves referenced
+    `claim_evidence_links` rows rather than mutating/deleting referenced metrics.
     """
+    cm_cols = _table_columns(conn, "calculated_metrics")
+    has_v5_calc = {
+        "formula_lineage_id",
+        "calc_revision",
+        "comparison_period_key",
+        "lifecycle_status",
+    }.issubset(cm_cols)
+
+    eff_lineage_id: str | None = None
+    if has_v5_calc:
+        eff_lineage_id = (
+            formula_lineage_id
+            if formula_lineage_id is not None
+            else resolve_formula_lineage_id(calc_metric_code, formula_version)
+        )
+    comp_key = _canonical_comparison_period_key(comparison_period)
+
     started_tx = False
     savepoint_name: str | None = None
     if not conn.in_transaction:
@@ -291,34 +442,68 @@ def upsert_calculated_metric_with_inputs(
             conn.execute(f"RELEASE SAVEPOINT {savepoint_name};")
 
     try:
-        existing = conn.execute(
-            """
-            SELECT
-                calc_id,
-                metric_definition_note,
-                formula_expression,
-                computation_status,
-                output_value,
-                output_unit
-            FROM calculated_metrics
-            WHERE company_id = ?
-              AND reporting_basis = ?
-              AND accounting_basis = ?
-              AND calc_metric_code = ?
-              AND formula_version = ?
-              AND reporting_period = ?
-              AND COALESCE(comparison_period, '') = COALESCE(?, '')
-            """,
-            (
-                company_id,
-                reporting_basis,
-                accounting_basis,
-                calc_metric_code,
-                formula_version,
-                reporting_period,
-                comparison_period,
-            ),
-        ).fetchone()
+        if has_v5_calc:
+            existing = conn.execute(
+                """
+                SELECT
+                    calc_id,
+                    formula_version,
+                    calc_revision,
+                    metric_definition_note,
+                    formula_expression,
+                    computation_status,
+                    output_value,
+                    output_unit
+                FROM calculated_metrics
+                WHERE company_id = ?
+                  AND reporting_basis = ?
+                  AND accounting_basis = ?
+                  AND calc_metric_code = ?
+                  AND formula_lineage_id = ?
+                  AND reporting_period = ?
+                  AND comparison_period_key = ?
+                  AND lifecycle_status = 'ACTIVE'
+                """,
+                (
+                    company_id,
+                    reporting_basis,
+                    accounting_basis,
+                    calc_metric_code,
+                    eff_lineage_id,
+                    reporting_period,
+                    comp_key,
+                ),
+            ).fetchone()
+        else:
+            existing = conn.execute(
+                """
+                SELECT
+                    calc_id,
+                    formula_version,
+                    metric_definition_note,
+                    formula_expression,
+                    computation_status,
+                    output_value,
+                    output_unit
+                FROM calculated_metrics
+                WHERE company_id = ?
+                  AND reporting_basis = ?
+                  AND accounting_basis = ?
+                  AND calc_metric_code = ?
+                  AND formula_version = ?
+                  AND reporting_period = ?
+                  AND COALESCE(comparison_period, '') = ?
+                """,
+                (
+                    company_id,
+                    reporting_basis,
+                    accounting_basis,
+                    calc_metric_code,
+                    formula_version,
+                    reporting_period,
+                    comp_key,
+                ),
+            ).fetchone()
 
         if existing is not None:
             old_calc_id = str(existing["calc_id"])
@@ -342,7 +527,8 @@ def upsert_calculated_metric_with_inputs(
             ]
             incoming_inputs_sorted = sorted((str(role), str(fid)) for role, fid in inputs)
             same_semantics = (
-                str(existing["metric_definition_note"]) == metric_definition_note
+                str(existing["formula_version"]) == formula_version
+                and str(existing["metric_definition_note"]) == metric_definition_note
                 and str(existing["formula_expression"]) == formula_expression
                 and str(existing["computation_status"]) == computation_status
                 and existing["output_value"] == output_value
@@ -360,14 +546,15 @@ def upsert_calculated_metric_with_inputs(
                     return
                 raise CalculatedMetricReferencedError(
                     f"Cannot mutate or delete calculated metric {old_calc_id!r} referenced by "
-                    f"{ref_count} claim_evidence_links row(s); preserve existing provenance."
+                    f"{ref_count} claim_evidence_links row(s); use supersede_calculated_metric_with_inputs."
                 )
 
             if old_calc_id == calc_id:
                 conn.execute(
                     """
                     UPDATE calculated_metrics
-                    SET metric_definition_note = ?,
+                    SET formula_version = ?,
+                        metric_definition_note = ?,
                         formula_expression = ?,
                         computation_status = ?,
                         output_value = ?,
@@ -376,6 +563,7 @@ def upsert_calculated_metric_with_inputs(
                     WHERE calc_id = ?
                     """,
                     (
+                        formula_version,
                         metric_definition_note,
                         formula_expression,
                         computation_status,
@@ -410,32 +598,64 @@ def upsert_calculated_metric_with_inputs(
                 (old_calc_id,),
             )
 
-        conn.execute(
-            """
-            INSERT INTO calculated_metrics (
-                calc_id, company_id, reporting_basis, accounting_basis,
-                calc_metric_code, formula_version, metric_definition_note,
-                reporting_period, comparison_period, formula_expression,
-                computation_status, output_value, output_unit, computed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                calc_id,
-                company_id,
-                reporting_basis,
-                accounting_basis,
-                calc_metric_code,
-                formula_version,
-                metric_definition_note,
-                reporting_period,
-                comparison_period,
-                formula_expression,
-                computation_status,
-                output_value,
-                output_unit,
-                computed_at,
-            ),
-        )
+        if has_v5_calc:
+            conn.execute(
+                """
+                INSERT INTO calculated_metrics (
+                    calc_id, company_id, reporting_basis, accounting_basis,
+                    calc_metric_code, formula_lineage_id, formula_version, calc_revision,
+                    metric_definition_note, reporting_period, comparison_period, comparison_period_key,
+                    formula_expression, computation_status, output_value, output_unit, computed_at,
+                    lifecycle_status, superseded_at, superseded_by_calc_id, retired_at, retirement_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', NULL, NULL, NULL, NULL)
+                """,
+                (
+                    calc_id,
+                    company_id,
+                    reporting_basis,
+                    accounting_basis,
+                    calc_metric_code,
+                    eff_lineage_id,
+                    formula_version,
+                    calc_revision,
+                    metric_definition_note,
+                    reporting_period,
+                    comparison_period,
+                    comp_key,
+                    formula_expression,
+                    computation_status,
+                    output_value,
+                    output_unit,
+                    computed_at,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO calculated_metrics (
+                    calc_id, company_id, reporting_basis, accounting_basis,
+                    calc_metric_code, formula_version, metric_definition_note,
+                    reporting_period, comparison_period, formula_expression,
+                    computation_status, output_value, output_unit, computed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    calc_id,
+                    company_id,
+                    reporting_basis,
+                    accounting_basis,
+                    calc_metric_code,
+                    formula_version,
+                    metric_definition_note,
+                    reporting_period,
+                    comparison_period,
+                    formula_expression,
+                    computation_status,
+                    output_value,
+                    output_unit,
+                    computed_at,
+                ),
+            )
 
         for input_role, fact_id in inputs:
             conn.execute(
@@ -458,6 +678,366 @@ def upsert_calculated_metric_with_inputs(
         except Exception as cleanup_exc:
             exc.add_note(
                 f"Cleanup warning: failed to roll back upsert_calculated_metric_with_inputs: {cleanup_exc!r}"
+            )
+        raise
+
+
+def supersede_calculated_metric_with_inputs(
+    conn: sqlite3.Connection,
+    *,
+    old_calc_id: str,
+    new_calc_id: str,
+    company_id: str,
+    reporting_basis: str,
+    accounting_basis: str,
+    calc_metric_code: str,
+    formula_lineage_id: str,
+    formula_version: str,
+    metric_definition_note: str,
+    reporting_period: str,
+    comparison_period: str | None,
+    formula_expression: str,
+    computation_status: str,
+    output_value: str | None,
+    output_unit: str,
+    computed_at: str,
+    inputs: list[tuple[str, str]],
+    superseded_at: str | None = None,
+) -> int:
+    """Atomically supersede an ACTIVE calculation with a strictly higher ACTIVE revision."""
+    if old_calc_id == new_calc_id:
+        raise CalculationSupersessionError(
+            "new_calc_id must differ from old_calc_id during calculation supersession."
+        )
+
+    comp_key = _canonical_comparison_period_key(comparison_period)
+    eff_superseded_at = superseded_at or computed_at
+
+    started_tx = False
+    savepoint_name: str | None = None
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE;")
+        started_tx = True
+    else:
+        savepoint_name = f"sp_v5_sup_{uuid.uuid4().hex[:12]}"
+        conn.execute(f"SAVEPOINT {savepoint_name};")
+
+    try:
+        old_row = conn.execute(
+            """
+            SELECT
+                calc_id, company_id, reporting_basis, accounting_basis,
+                calc_metric_code, formula_lineage_id, reporting_period,
+                comparison_period_key, calc_revision, lifecycle_status
+            FROM calculated_metrics
+            WHERE calc_id = ?
+            """,
+            (old_calc_id,),
+        ).fetchone()
+        if old_row is None:
+            raise CalculationSupersessionError(f"Calculation {old_calc_id!r} not found.")
+        if str(old_row["lifecycle_status"]) != "ACTIVE":
+            raise CalculationSupersessionError(
+                f"Calculation {old_calc_id!r} is in terminal state {old_row['lifecycle_status']!r}; cannot supersede."
+            )
+
+        incoming_identity = (
+            company_id,
+            reporting_basis,
+            accounting_basis,
+            calc_metric_code,
+            formula_lineage_id,
+            reporting_period,
+            comp_key,
+        )
+        old_identity = (
+            str(old_row["company_id"]),
+            str(old_row["reporting_basis"]),
+            str(old_row["accounting_basis"]),
+            str(old_row["calc_metric_code"]),
+            str(old_row["formula_lineage_id"]),
+            str(old_row["reporting_period"]),
+            str(old_row["comparison_period_key"]),
+        )
+        if old_identity != incoming_identity:
+            raise CalculationSupersessionError(
+                f"Supersession identity mismatch between old_calc_id={old_calc_id!r} "
+                f"{old_identity!r} and replacement {incoming_identity!r}."
+            )
+
+        new_revision = int(old_row["calc_revision"]) + 1
+
+        # Step 1: Transition old calculation ACTIVE -> SUPERSEDED (composite FK is DEFERRABLE INITIALLY DEFERRED)
+        cur = conn.execute(
+            """
+            UPDATE calculated_metrics
+            SET lifecycle_status = 'SUPERSEDED',
+                superseded_at = ?,
+                superseded_by_calc_id = ?
+            WHERE calc_id = ?
+              AND lifecycle_status = 'ACTIVE'
+            """,
+            (eff_superseded_at, new_calc_id, old_calc_id),
+        )
+        if cur.rowcount != 1:
+            raise CalculationSupersessionError(
+                f"Failed marking calculation {old_calc_id!r} SUPERSEDED atomically."
+            )
+
+        # Step 2: Insert replacement revision as ACTIVE with its immutable input provenance
+        conn.execute(
+            """
+            INSERT INTO calculated_metrics (
+                calc_id, company_id, reporting_basis, accounting_basis,
+                calc_metric_code, formula_lineage_id, formula_version, calc_revision,
+                metric_definition_note, reporting_period, comparison_period, comparison_period_key,
+                formula_expression, computation_status, output_value, output_unit, computed_at,
+                lifecycle_status, superseded_at, superseded_by_calc_id, retired_at, retirement_reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', NULL, NULL, NULL, NULL)
+            """,
+            (
+                new_calc_id,
+                company_id,
+                reporting_basis,
+                accounting_basis,
+                calc_metric_code,
+                formula_lineage_id,
+                formula_version,
+                new_revision,
+                metric_definition_note,
+                reporting_period,
+                comparison_period,
+                comp_key,
+                formula_expression,
+                computation_status,
+                output_value,
+                output_unit,
+                computed_at,
+            ),
+        )
+
+        for input_role, fact_id in inputs:
+            conn.execute(
+                """
+                INSERT INTO calculated_metric_inputs (
+                    calc_id, input_role, fact_id, company_id, reporting_basis
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (new_calc_id, input_role, fact_id, company_id, reporting_basis),
+            )
+
+        for tbl in ("calculated_metrics", "calculated_metric_inputs"):
+            fk_violations = conn.execute(f"PRAGMA foreign_key_check({tbl});").fetchall()
+            if fk_violations:
+                raise sqlite3.IntegrityError(
+                    f"Foreign-key violation in {tbl} during supersession: {[tuple(v) for v in fk_violations]}"
+                )
+
+        if started_tx:
+            conn.execute("COMMIT;")
+        else:
+            conn.execute(f"RELEASE SAVEPOINT {savepoint_name};")
+        return new_revision
+    except BaseException as exc:
+        try:
+            if started_tx:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+            elif savepoint_name is not None:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint_name};")
+                conn.execute(f"RELEASE SAVEPOINT {savepoint_name};")
+        except Exception as cleanup_exc:
+            exc.add_note(
+                f"Cleanup warning: failed rolling back supersede_calculated_metric_with_inputs: {cleanup_exc!r}"
+            )
+        raise
+
+
+def retire_calculated_metric(
+    conn: sqlite3.Connection,
+    *,
+    calc_id: str,
+    company_id: str,
+    retirement_reason: str,
+    retired_at: str,
+) -> None:
+    """Atomically retire an ACTIVE calculated metric into terminal RETIRED state."""
+    if retirement_reason not in _VALID_RETIREMENT_REASONS:
+        raise ValueError(
+            f"Invalid retirement_reason={retirement_reason!r}; expected one of {sorted(_VALID_RETIREMENT_REASONS)}"
+        )
+
+    started_tx = False
+    savepoint_name: str | None = None
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE;")
+        started_tx = True
+    else:
+        savepoint_name = f"sp_v5_ret_{uuid.uuid4().hex[:12]}"
+        conn.execute(f"SAVEPOINT {savepoint_name};")
+
+    try:
+        row = conn.execute(
+            "SELECT lifecycle_status FROM calculated_metrics WHERE calc_id = ? AND company_id = ?",
+            (calc_id, company_id),
+        ).fetchone()
+        if row is None:
+            raise CalculationSupersessionError(
+                f"Calculation {calc_id!r} for company {company_id!r} not found."
+            )
+        if str(row["lifecycle_status"]) != "ACTIVE":
+            raise CalculationSupersessionError(
+                f"Cannot retire calculation {calc_id!r} from terminal state {row['lifecycle_status']!r}."
+            )
+
+        conn.execute(
+            """
+            UPDATE calculated_metrics
+            SET lifecycle_status = 'RETIRED',
+                retired_at = ?,
+                retirement_reason = ?
+            WHERE calc_id = ?
+              AND company_id = ?
+              AND lifecycle_status = 'ACTIVE'
+            """,
+            (retired_at, retirement_reason, calc_id, company_id),
+        )
+        if started_tx:
+            conn.execute("COMMIT;")
+        else:
+            conn.execute(f"RELEASE SAVEPOINT {savepoint_name};")
+    except BaseException as exc:
+        try:
+            if started_tx:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+            elif savepoint_name is not None:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint_name};")
+                conn.execute(f"RELEASE SAVEPOINT {savepoint_name};")
+        except Exception as cleanup_exc:
+            exc.add_note(
+                f"Cleanup warning: failed rolling back retire_calculated_metric: {cleanup_exc!r}"
+            )
+        raise
+
+
+def archive_source_document_and_retire_metrics(
+    conn: sqlite3.Connection,
+    *,
+    document_id: str,
+    company_id: str,
+    target_lifecycle_status: str = "ARCHIVED",
+    superseded_by_document_id: str | None = None,
+    updated_at: str,
+) -> list[str]:
+    """Transition an ACTIVE document to ARCHIVED/SUPERSEDED and retire dependent ACTIVE metrics."""
+    if target_lifecycle_status not in {"ARCHIVED", "SUPERSEDED"}:
+        raise ValueError(
+            f"target_lifecycle_status must be ARCHIVED or SUPERSEDED; got {target_lifecycle_status!r}"
+        )
+    if target_lifecycle_status == "SUPERSEDED" and (
+        not superseded_by_document_id or superseded_by_document_id == document_id
+    ):
+        raise ValueError("SUPERSEDED document requires a distinct superseded_by_document_id.")
+    if target_lifecycle_status == "ARCHIVED" and superseded_by_document_id is not None:
+        raise ValueError("ARCHIVED document must not carry superseded_by_document_id.")
+
+    retirement_reason = (
+        "SOURCE_DOCUMENT_SUPERSEDED"
+        if target_lifecycle_status == "SUPERSEDED"
+        else "SOURCE_DOCUMENT_ARCHIVED"
+    )
+
+    started_tx = False
+    savepoint_name: str | None = None
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE;")
+        started_tx = True
+    else:
+        savepoint_name = f"sp_v5_docarch_{uuid.uuid4().hex[:12]}"
+        conn.execute(f"SAVEPOINT {savepoint_name};")
+
+    try:
+        doc_row = conn.execute(
+            "SELECT lifecycle_status FROM source_documents WHERE document_id = ? AND company_id = ?",
+            (document_id, company_id),
+        ).fetchone()
+        if doc_row is None:
+            raise ValueError(f"Document {document_id!r} for company {company_id!r} not found.")
+        if str(doc_row["lifecycle_status"]) != "ACTIVE":
+            raise ValueError(
+                f"Document {document_id!r} is already {doc_row['lifecycle_status']!r}."
+            )
+
+        conn.execute(
+            """
+            UPDATE source_documents
+            SET lifecycle_status = ?,
+                superseded_by_document_id = ?,
+                row_version = row_version + 1,
+                updated_at = ?
+            WHERE document_id = ?
+              AND company_id = ?
+              AND lifecycle_status = 'ACTIVE'
+            """,
+            (
+                target_lifecycle_status,
+                superseded_by_document_id,
+                updated_at,
+                document_id,
+                company_id,
+            ),
+        )
+
+        dependent_rows = conn.execute(
+            """
+            SELECT DISTINCT cm.calc_id
+            FROM calculated_metrics AS cm
+            JOIN calculated_metric_inputs AS cmi
+              ON cmi.calc_id = cm.calc_id
+             AND cmi.company_id = cm.company_id
+            JOIN financial_facts AS ff
+              ON ff.fact_id = cmi.fact_id
+             AND ff.company_id = cmi.company_id
+            WHERE cm.company_id = ?
+              AND ff.document_id = ?
+              AND cm.lifecycle_status = 'ACTIVE'
+            ORDER BY cm.calc_id ASC
+            """,
+            (company_id, document_id),
+        ).fetchall()
+        retired_calc_ids = [str(r["calc_id"]) for r in dependent_rows]
+
+        for cid in retired_calc_ids:
+            conn.execute(
+                """
+                UPDATE calculated_metrics
+                SET lifecycle_status = 'RETIRED',
+                    retired_at = ?,
+                    retirement_reason = ?
+                WHERE calc_id = ?
+                  AND company_id = ?
+                  AND lifecycle_status = 'ACTIVE'
+                """,
+                (updated_at, retirement_reason, cid, company_id),
+            )
+
+        if started_tx:
+            conn.execute("COMMIT;")
+        else:
+            conn.execute(f"RELEASE SAVEPOINT {savepoint_name};")
+        return retired_calc_ids
+    except BaseException as exc:
+        try:
+            if started_tx:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+            elif savepoint_name is not None:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint_name};")
+                conn.execute(f"RELEASE SAVEPOINT {savepoint_name};")
+        except Exception as cleanup_exc:
+            exc.add_note(
+                f"Cleanup warning: failed rolling back archive_source_document_and_retire_metrics: {cleanup_exc!r}"
             )
         raise
 
@@ -514,13 +1094,12 @@ def search_evidence_spans_fts(
 MAX_RESEARCH_RUNS_LIST_LIMIT = 200
 
 _VALID_REPORTING_BASES = frozenset({"CONSOLIDATED", "STANDALONE"})
-_VALID_EXECUTION_MODES = frozenset({"LLM_SYNTHESIS", "DETERMINISTIC_ONLY", "DETERMINISTIC_FALLBACK"})
+_VALID_EXECUTION_MODES = frozenset({"LLM_SYNTHESIS", "DETERMINISTIC_ONLY"})
 _VALID_RUN_STATUSES = frozenset(
     {
         "COMPLETED_CHECKS_PASSED",
         "COMPLETED_WITH_DOWNGRADES",
         "COMPLETED_DETERMINISTIC_ONLY",
-        "COMPLETED_DETERMINISTIC_FALLBACK",
         "FAILED",
     }
 )
@@ -688,6 +1267,7 @@ def _prepare_research_run_payload(
         run.get("output_tokens"),
         run.get("latency_ms"),
         run.get("error_summary"),
+        run.get("initiated_by_user_id"),
         str(run["created_at"]),
     )
 
@@ -850,8 +1430,9 @@ def insert_research_run_with_claims(
                 run_id, company_id, reporting_basis, focus_period,
                 query_text, execution_mode, prompt_version, selected_doc_ids_json,
                 llm_provider, llm_model_id, run_status,
-                input_tokens, output_tokens, latency_ms, error_summary, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                input_tokens, output_tokens, latency_ms, error_summary,
+                initiated_by_user_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             run_params,
         )
@@ -929,7 +1510,8 @@ def get_research_run(
             run_id, company_id, reporting_basis, focus_period,
             query_text, execution_mode, prompt_version, selected_doc_ids_json,
             llm_provider, llm_model_id, run_status,
-            input_tokens, output_tokens, latency_ms, error_summary, created_at
+            input_tokens, output_tokens, latency_ms, error_summary,
+            initiated_by_user_id, created_at
         FROM research_runs
         WHERE run_id = ?
           {company_clause}
@@ -1035,7 +1617,8 @@ def list_research_runs(
             run_id, company_id, reporting_basis, focus_period,
             query_text, execution_mode, prompt_version, selected_doc_ids_json,
             llm_provider, llm_model_id, run_status,
-            input_tokens, output_tokens, latency_ms, error_summary, created_at
+            input_tokens, output_tokens, latency_ms, error_summary,
+            initiated_by_user_id, created_at
         FROM research_runs
         WHERE company_id = ?
           {basis_clause}
@@ -1088,3 +1671,335 @@ def get_evidence_span_with_document(
         params,
     ).fetchone()
     return dict(row) if row is not None else None
+
+
+def get_research_run_with_provenance(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    company_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Hydrate a research run including historical SUPERSEDED/RETIRED calculations and ARCHIVED/SUPERSEDED documents."""
+    base = get_research_run(conn, run_id=run_id, company_id=company_id)
+    if base is None:
+        return None
+
+    for claim in base["claims"]:
+        for link in claim["evidence_links"]:
+            if link["calc_id"] is not None:
+                calc_row = conn.execute(
+                    """
+                    SELECT
+                        calc_id, calc_metric_code, formula_lineage_id, formula_version,
+                        calc_revision, lifecycle_status, superseded_at, superseded_by_calc_id,
+                        retired_at, retirement_reason, computation_status, output_value, output_unit
+                    FROM calculated_metrics
+                    WHERE calc_id = ? AND company_id = ?
+                    """,
+                    (link["calc_id"], link["company_id"]),
+                ).fetchone()
+                link["historical_anchor"] = (
+                    {"anchor_type": "CALCULATED_METRIC", **dict(calc_row)}
+                    if calc_row is not None
+                    else None
+                )
+            elif link["fact_id"] is not None:
+                fact_row = conn.execute(
+                    """
+                    SELECT
+                        ff.fact_id, ff.metric_code, ff.reporting_period, ff.accounting_standard,
+                        ff.reporting_basis, ff.display_value_crores, ff.document_id,
+                        sd.lifecycle_status AS document_lifecycle_status,
+                        sd.superseded_by_document_id, sd.original_filename
+                    FROM financial_facts AS ff
+                    JOIN source_documents AS sd
+                      ON sd.document_id = ff.document_id
+                     AND sd.company_id = ff.company_id
+                    WHERE ff.fact_id = ? AND ff.company_id = ?
+                    """,
+                    (link["fact_id"], link["company_id"]),
+                ).fetchone()
+                link["historical_anchor"] = (
+                    {"anchor_type": "FINANCIAL_FACT", **dict(fact_row)}
+                    if fact_row is not None
+                    else None
+                )
+            elif link["span_id"] is not None:
+                span_row = conn.execute(
+                    """
+                    SELECT
+                        es.span_id, es.document_id, es.page_number, es.section_role,
+                        es.verbatim_quote, sd.lifecycle_status AS document_lifecycle_status,
+                        sd.superseded_by_document_id, sd.original_filename
+                    FROM evidence_spans AS es
+                    JOIN source_documents AS sd
+                      ON sd.document_id = es.document_id
+                     AND sd.company_id = es.company_id
+                    WHERE es.span_id = ? AND es.company_id = ?
+                    """,
+                    (link["span_id"], link["company_id"]),
+                ).fetchone()
+                link["historical_anchor"] = (
+                    {"anchor_type": "EVIDENCE_SPAN", **dict(span_row)}
+                    if span_row is not None
+                    else None
+                )
+    return base
+
+
+SYSTEM_WATERMARK_SETTING_KEY = "system.change_events_watermark"
+MAX_CHANGE_EVENT_PAYLOAD_BYTES = 4096
+
+_VALID_EVENT_ENTITY_TYPES = frozenset(
+    {
+        "COMPANY",
+        "SOURCE_DOCUMENT",
+        "FINANCIAL_FACT",
+        "CALCULATED_METRIC",
+        "RESEARCH_RUN",
+        "PROCESSING_JOB",
+        "APP_SETTING",
+        "SYSTEM",
+    }
+)
+
+
+def upsert_app_setting(
+    conn: sqlite3.Connection,
+    *,
+    setting_key: str,
+    value_obj: Any,
+    updated_at: str,
+    description: str | None = None,
+    updated_by_user_id: str | None = None,
+    _allow_system_key: bool = False,
+) -> None:
+    """Create or update an app_settings row with row_version increment and system.* guard."""
+    cleaned_key = setting_key.strip()
+    if not cleaned_key:
+        raise ValueError("setting_key must not be empty.")
+    if cleaned_key.startswith("system.") and not _allow_system_key:
+        raise PermissionError(
+            f"Setting key {cleaned_key!r} belongs to the protected system.* namespace."
+        )
+
+    value_json = json.dumps(value_obj, separators=(",", ":"), sort_keys=True)
+    existing = conn.execute(
+        "SELECT row_version FROM app_settings WHERE setting_key = ?",
+        (cleaned_key,),
+    ).fetchone()
+    if existing is None:
+        conn.execute(
+            """
+            INSERT INTO app_settings (
+                setting_key, value_json, description, updated_by_user_id, row_version, updated_at
+            ) VALUES (?, ?, ?, ?, 1, ?)
+            """,
+            (cleaned_key, value_json, description, updated_by_user_id, updated_at),
+        )
+    else:
+        conn.execute(
+            """
+            UPDATE app_settings
+            SET value_json = ?,
+                description = COALESCE(?, description),
+                updated_by_user_id = ?,
+                row_version = row_version + 1,
+                updated_at = ?
+            WHERE setting_key = ?
+            """,
+            (value_json, description, updated_by_user_id, updated_at, cleaned_key),
+        )
+
+
+def append_change_event(
+    conn: sqlite3.Connection,
+    *,
+    event_type: str,
+    entity_type: str,
+    entity_id: str,
+    payload: dict[str, Any],
+    created_at: str,
+    company_id: str | None = None,
+    actor_user_id: str | None = None,
+) -> int:
+    """Append a bounded <= 4096-byte JSON event to change_events and return its event_id."""
+    if not event_type or not event_type.strip():
+        raise ValueError("event_type must be a non-empty string.")
+    if entity_type not in _VALID_EVENT_ENTITY_TYPES:
+        raise ValueError(
+            f"Invalid entity_type={entity_type!r}; expected one of {sorted(_VALID_EVENT_ENTITY_TYPES)}"
+        )
+    if not isinstance(payload, dict):
+        raise ValueError("change_event payload must be a JSON object dict.")
+
+    payload_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    payload_bytes = len(payload_json.encode("utf-8"))
+    if payload_bytes > MAX_CHANGE_EVENT_PAYLOAD_BYTES:
+        raise ValueError(
+            f"change_events payload size {payload_bytes} bytes exceeds "
+            f"MAX_CHANGE_EVENT_PAYLOAD_BYTES={MAX_CHANGE_EVENT_PAYLOAD_BYTES}."
+        )
+
+    cur = conn.execute(
+        """
+        INSERT INTO change_events (
+            event_type, entity_type, entity_id, company_id, actor_user_id, payload_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (event_type, entity_type, entity_id, company_id, actor_user_id, payload_json, created_at),
+    )
+    return int(cur.lastrowid)
+
+
+def _read_change_events_watermark(conn: sqlite3.Connection) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT value_json FROM app_settings WHERE setting_key = ?",
+        (SYSTEM_WATERMARK_SETTING_KEY,),
+    ).fetchone()
+    if row is None:
+        return {
+            "min_available_event_id": 0,
+            "pruned_through_event_id": 0,
+            "total_pruned": 0,
+            "last_pruned_at": None,
+        }
+    return json.loads(str(row["value_json"]))
+
+
+def prune_change_events(
+    conn: sqlite3.Connection,
+    *,
+    retain_after_event_id: int,
+    pruned_at: str | None = None,
+) -> dict[str, Any]:
+    """Atomically prune events <= retain_after_event_id and advance the watermark."""
+    if isinstance(retain_after_event_id, bool) or not isinstance(retain_after_event_id, int) or retain_after_event_id < 0:
+        raise ValueError(f"retain_after_event_id must be a non-negative int; got {retain_after_event_id!r}")
+
+    stamp = pruned_at or datetime.now(timezone.utc).isoformat()
+    started_tx = False
+    savepoint_name: str | None = None
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE;")
+        started_tx = True
+    else:
+        savepoint_name = f"sp_v5_prune_{uuid.uuid4().hex[:12]}"
+        conn.execute(f"SAVEPOINT {savepoint_name};")
+
+    try:
+        current_wm = _read_change_events_watermark(conn)
+        cur = conn.execute(
+            "DELETE FROM change_events WHERE event_id <= ?",
+            (retain_after_event_id,),
+        )
+        deleted_count = int(cur.rowcount or 0)
+        new_pruned_through = max(int(current_wm.get("pruned_through_event_id", 0)), retain_after_event_id)
+        min_avail_row = conn.execute("SELECT COALESCE(MIN(event_id), 0) FROM change_events").fetchone()
+        min_avail = int(min_avail_row[0]) if min_avail_row and int(min_avail_row[0]) > 0 else new_pruned_through + 1
+
+        new_wm = {
+            "min_available_event_id": min_avail,
+            "pruned_through_event_id": new_pruned_through,
+            "total_pruned": int(current_wm.get("total_pruned", 0)) + deleted_count,
+            "last_pruned_at": stamp,
+        }
+        upsert_app_setting(
+            conn,
+            setting_key=SYSTEM_WATERMARK_SETTING_KEY,
+            value_obj=new_wm,
+            updated_at=stamp,
+            _allow_system_key=True,
+        )
+
+        if started_tx:
+            conn.execute("COMMIT;")
+        else:
+            conn.execute(f"RELEASE SAVEPOINT {savepoint_name};")
+        return {**new_wm, "deleted_count": deleted_count}
+    except BaseException as exc:
+        try:
+            if started_tx:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+            elif savepoint_name is not None:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint_name};")
+                conn.execute(f"RELEASE SAVEPOINT {savepoint_name};")
+        except Exception as cleanup_exc:
+            exc.add_note(f"Cleanup warning: failed rolling back prune_change_events: {cleanup_exc!r}")
+        raise
+
+
+def get_change_events_since(
+    conn: sqlite3.Connection,
+    *,
+    last_event_id: int,
+    company_id: str | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Fetch replayable SSE events after last_event_id, or signal resync_required on gaps/regression."""
+    if isinstance(last_event_id, bool) or not isinstance(last_event_id, int) or last_event_id < 0:
+        raise ValueError(f"last_event_id must be a non-negative int; got {last_event_id!r}")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 1000:
+        raise ValueError(f"limit must be an int between 1 and 1000; got {limit!r}")
+
+    wm = _read_change_events_watermark(conn)
+    pruned_through = int(wm.get("pruned_through_event_id", 0))
+    max_event_row = conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM change_events").fetchone()
+    current_max_event_id = max(int(max_event_row[0]), pruned_through)
+
+    if last_event_id < pruned_through:
+        return {
+            "resync_required": True,
+            "reason": f"Client cursor last_event_id={last_event_id} precedes pruned_through_event_id={pruned_through}.",
+            "pruned_through_event_id": pruned_through,
+            "current_max_event_id": current_max_event_id,
+            "events": [],
+        }
+
+    if last_event_id > current_max_event_id:
+        return {
+            "resync_required": True,
+            "reason": (
+                f"Client cursor last_event_id={last_event_id} exceeds current_max_event_id="
+                f"{current_max_event_id} (possible backup restoration or cursor regression)."
+            ),
+            "pruned_through_event_id": pruned_through,
+            "current_max_event_id": current_max_event_id,
+            "events": [],
+        }
+
+    params: list[Any] = [last_event_id]
+    company_clause = ""
+    if company_id is not None:
+        company_clause = "AND (company_id = ? OR company_id IS NULL)"
+        params.append(company_id)
+    params.append(limit)
+
+    rows = conn.execute(
+        f"""
+        SELECT
+            event_id, event_type, entity_type, entity_id,
+            company_id, actor_user_id, payload_json, created_at
+        FROM change_events
+        WHERE event_id > ?
+          {company_clause}
+        ORDER BY event_id ASC
+        LIMIT ?
+        """,
+        params,
+    ).fetchall()
+
+    events: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["payload"] = json.loads(item["payload_json"])
+        events.append(item)
+
+    return {
+        "resync_required": False,
+        "reason": None,
+        "pruned_through_event_id": pruned_through,
+        "current_max_event_id": current_max_event_id,
+        "events": events,
+    }

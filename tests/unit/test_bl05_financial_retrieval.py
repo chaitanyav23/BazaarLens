@@ -442,7 +442,14 @@ def test_statutory_provenance_invariants_and_abstention_candidates(tmp_path: Pat
     conn.execute("PRAGMA foreign_keys = OFF;")
     conn.execute(
         """
-        INSERT INTO financial_facts VALUES (
+        INSERT INTO financial_facts (
+            fact_id, company_id, document_id, evidence_span_id,
+            metric_code, source_metric_label, accounting_standard, reporting_basis,
+            financial_year, reporting_period, period_type, period_end,
+            raw_value_text, currency, raw_unit, scale_multiplier,
+            canonical_value_inr, display_value_crores,
+            extraction_method, validation_status, validation_notes, created_at
+        ) VALUES (
             'fct_missing_span', 'comp_infy', 'INFY-Q2-FY27-OUTCOME', 'spn_does_not_exist',
             'OTHER_INCOME', 'Other income', 'IND_AS', 'CONSOLIDATED',
             'FY2027', 'FY2027-Q1', 'Q', '2026-06-30',
@@ -453,7 +460,14 @@ def test_statutory_provenance_invariants_and_abstention_candidates(tmp_path: Pat
     )
     conn.execute(
         """
-        INSERT INTO financial_facts VALUES (
+        INSERT INTO financial_facts (
+            fact_id, company_id, document_id, evidence_span_id,
+            metric_code, source_metric_label, accounting_standard, reporting_basis,
+            financial_year, reporting_period, period_type, period_end,
+            raw_value_text, currency, raw_unit, scale_multiplier,
+            canonical_value_inr, display_value_crores,
+            extraction_method, validation_status, validation_notes, created_at
+        ) VALUES (
             'fct_cross_doc_span', 'comp_infy', 'INFY-Q2-FY27-OUTCOME', 'spn_peer_stat',
             'FINANCE_COSTS', 'Finance costs', 'IND_AS', 'CONSOLIDATED',
             'FY2027', 'FY2027-Q1', 'Q', '2026-06-30',
@@ -604,6 +618,7 @@ def test_formula_registry_unknown_formulas_and_non_computed_statuses(
         accounting_basis="CROSS_STANDARD",
         calc_metric_code="EBITDA_DERIVED",
         formula_version="custom_ebitda_v99",
+        formula_lineage_id="custom_ebitda_v99_lineage",
         metric_definition_note="Custom unapproved formula.",
         reporting_period="FY2027-Q2",
         comparison_period=None,
@@ -810,10 +825,15 @@ def test_calculated_metric_input_provenance_completeness_and_adversarial_links(
     # 1. Calculation with ZERO persisted input links (missing input link)
     conn.execute(
         """
-        INSERT INTO calculated_metrics VALUES (
+        INSERT INTO calculated_metrics (
+            calc_id, company_id, reporting_basis, accounting_basis,
+            calc_metric_code, formula_lineage_id, formula_version, metric_definition_note,
+            reporting_period, comparison_period, comparison_period_key,
+            formula_expression, computation_status, output_value, output_unit, computed_at
+        ) VALUES (
             'calc_zero_links', 'comp_infy', 'CONSOLIDATED', 'IND_AS',
-            'REVENUE_YOY_PCT', 'growth_pct_direct_fact_v1', 'Missing input links test',
-            'FY2027-Q2', 'FY2026-Q2', 'missing / link', 'COMPUTED', '10.69', 'PERCENT',
+            'REVENUE_YOY_PCT', 'revenue_yoy_direct_fact', 'growth_pct_direct_fact_v1', 'Missing input links test',
+            'FY2027-Q2', 'FY2026-Q2', 'FY2026-Q2', 'missing / link', 'COMPUTED', '10.69', 'PERCENT',
             '2026-12-18T10:03:00Z'
         )
         """
@@ -822,10 +842,15 @@ def test_calculated_metric_input_provenance_completeness_and_adversarial_links(
     # 2. Calculation with 1 valid link + 1 link to a missing financial_facts row
     conn.execute(
         """
-        INSERT INTO calculated_metrics VALUES (
+        INSERT INTO calculated_metrics (
+            calc_id, company_id, reporting_basis, accounting_basis,
+            calc_metric_code, formula_lineage_id, formula_version, metric_definition_note,
+            reporting_period, comparison_period, comparison_period_key,
+            formula_expression, computation_status, output_value, output_unit, computed_at
+        ) VALUES (
             'calc_missing_fact_link', 'comp_infy', 'CONSOLIDATED', 'IND_AS',
-            'REVENUE_QOQ_PCT', 'growth_pct_direct_fact_v1', 'Missing fact input test',
-            'FY2027-Q2', 'FY2027-Q1', 'cur / missing', 'COMPUTED', '2.14', 'PERCENT',
+            'REVENUE_QOQ_PCT', 'revenue_qoq_direct_fact', 'growth_pct_direct_fact_v1', 'Missing fact input test',
+            'FY2027-Q2', 'FY2027-Q1', 'FY2027-Q1', 'cur / missing', 'COMPUTED', '2.14', 'PERCENT',
             '2026-12-18T10:03:00Z'
         )
         """
@@ -841,10 +866,15 @@ def test_calculated_metric_input_provenance_completeness_and_adversarial_links(
     # 3. Calculation with cross-company input link (comp_peer)
     conn.execute(
         """
-        INSERT INTO calculated_metrics VALUES (
+        INSERT INTO calculated_metrics (
+            calc_id, company_id, reporting_basis, accounting_basis,
+            calc_metric_code, formula_lineage_id, formula_version, metric_definition_note,
+            reporting_period, comparison_period, comparison_period_key,
+            formula_expression, computation_status, output_value, output_unit, computed_at
+        ) VALUES (
             'calc_cross_company_link', 'comp_infy', 'CONSOLIDATED', 'IND_AS',
-            'PAT_YOY_PCT', 'growth_pct_direct_fact_v1', 'Cross-company input test',
-            'FY2027-Q2', 'FY2026-Q2', 'cur / peer', 'COMPUTED', '5.00', 'PERCENT',
+            'PAT_YOY_PCT', 'pat_yoy_direct_fact', 'growth_pct_direct_fact_v1', 'Cross-company input test',
+            'FY2027-Q2', 'FY2026-Q2', 'FY2026-Q2', 'cur / peer', 'COMPUTED', '5.00', 'PERCENT',
             '2026-12-18T10:03:00Z'
         )
         """
@@ -860,10 +890,15 @@ def test_calculated_metric_input_provenance_completeness_and_adversarial_links(
     # 4. Calculation with cross-basis input link (STANDALONE fact on CONSOLIDATED calc)
     conn.execute(
         """
-        INSERT INTO calculated_metrics VALUES (
+        INSERT INTO calculated_metrics (
+            calc_id, company_id, reporting_basis, accounting_basis,
+            calc_metric_code, formula_lineage_id, formula_version, metric_definition_note,
+            reporting_period, comparison_period, comparison_period_key,
+            formula_expression, computation_status, output_value, output_unit, computed_at
+        ) VALUES (
             'calc_cross_basis_link', 'comp_infy', 'CONSOLIDATED', 'IND_AS',
-            'PAT_QOQ_PCT', 'growth_pct_direct_fact_v1', 'Cross-basis input test',
-            'FY2027-Q2', 'FY2027-Q1', 'cur / standalone', 'COMPUTED', '3.00', 'PERCENT',
+            'PAT_QOQ_PCT', 'pat_qoq_direct_fact', 'growth_pct_direct_fact_v1', 'Cross-basis input test',
+            'FY2027-Q2', 'FY2027-Q1', 'FY2027-Q1', 'cur / standalone', 'COMPUTED', '3.00', 'PERCENT',
             '2026-12-18T10:03:00Z'
         )
         """
@@ -879,7 +914,14 @@ def test_calculated_metric_input_provenance_completeness_and_adversarial_links(
     # 5. Calculations with unresolvable source_document, unresolvable evidence_span, and non-statutory span
     conn.execute(
         """
-        INSERT INTO financial_facts VALUES
+        INSERT INTO financial_facts (
+            fact_id, company_id, document_id, evidence_span_id,
+            metric_code, source_metric_label, accounting_standard, reporting_basis,
+            financial_year, reporting_period, period_type, period_end,
+            raw_value_text, currency, raw_unit, scale_multiplier,
+            canonical_value_inr, display_value_crores,
+            extraction_method, validation_status, validation_notes, created_at
+        ) VALUES
             ('fct_bad_doc_ref', 'comp_infy', 'DOC-DOES-NOT-EXIST', 'spn_infy_q2_stat',
              'REVENUE', 'Revenue', 'IND_AS', 'CONSOLIDATED', 'FY2026', 'FY2026-Q2', 'Q', '2025-09-30',
              '44,490', 'INR', 'CRORES', '10000000', '444900000000', '44490', 'test', 'AUTO_VALIDATED', NULL, '2026-12-18T10:02:00Z'),
@@ -893,16 +935,21 @@ def test_calculated_metric_input_provenance_completeness_and_adversarial_links(
     )
     conn.execute(
         """
-        INSERT INTO calculated_metrics VALUES
+        INSERT INTO calculated_metrics (
+            calc_id, company_id, reporting_basis, accounting_basis,
+            calc_metric_code, formula_lineage_id, formula_version, metric_definition_note,
+            reporting_period, comparison_period, comparison_period_key,
+            formula_expression, computation_status, output_value, output_unit, computed_at
+        ) VALUES
             ('calc_missing_doc_input', 'comp_infy', 'CONSOLIDATED', 'IND_AS',
-             'REVENUE_YOY_PCT', 'growth_pct_direct_fact_v1', 'Missing doc input test',
-             'FY2026-FY', 'FY2025-FY', 'a / b', 'COMPUTED', '7.50', 'PERCENT', '2026-12-18T10:03:00Z'),
+             'REVENUE_YOY_PCT', 'revenue_yoy_direct_fact', 'growth_pct_direct_fact_v1', 'Missing doc input test',
+             'FY2026-FY', 'FY2025-FY', 'FY2025-FY', 'a / b', 'COMPUTED', '7.50', 'PERCENT', '2026-12-18T10:03:00Z'),
             ('calc_missing_span_input', 'comp_infy', 'CONSOLIDATED', 'IND_AS',
-             'PAT_YOY_PCT', 'growth_pct_direct_fact_v1', 'Missing span input test',
-             'FY2026-FY', 'FY2025-FY', 'a / b', 'COMPUTED', '6.10', 'PERCENT', '2026-12-18T10:03:00Z'),
+             'PAT_YOY_PCT', 'pat_yoy_direct_fact', 'growth_pct_direct_fact_v1', 'Missing span input test',
+             'FY2026-FY', 'FY2025-FY', 'FY2025-FY', 'a / b', 'COMPUTED', '6.10', 'PERCENT', '2026-12-18T10:03:00Z'),
             ('calc_non_stat_span_input', 'comp_infy', 'CONSOLIDATED', 'IFRS_INR',
-             'OP_PROFIT_YOY_PCT', 'op_growth_pct_ifrs_rep_v1', 'Non-statutory span input test',
-             'FY2026-FY', 'FY2025-FY', 'a / b', 'COMPUTED', '8.20', 'PERCENT', '2026-12-18T10:03:00Z')
+             'OP_PROFIT_YOY_PCT', 'op_profit_yoy_ifrs_rep', 'op_growth_pct_ifrs_rep_v1', 'Non-statutory span input test',
+             'FY2026-FY', 'FY2025-FY', 'FY2025-FY', 'a / b', 'COMPUTED', '8.20', 'PERCENT', '2026-12-18T10:03:00Z')
         """
     )
     conn.execute(

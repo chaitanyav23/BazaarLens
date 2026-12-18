@@ -13,6 +13,7 @@ from app.db.connection import init_schema, open_connection
 from app.db.migrations import (
     BL02_1_SCHEMA_VERSION,
     BL04_V3_SCHEMA_VERSION,
+    BL05_V4_SCHEMA_VERSION,
     CURRENT_SCHEMA_VERSION,
     SchemaMigrationError,
     get_schema_version,
@@ -304,7 +305,7 @@ def _build_populated_v3_database(db_file: Path) -> None:
         reporting_basis="CONSOLIDATED",
         accounting_basis="IND_AS",
         calc_metric_code="OPERATING_MARGIN_PCT",
-        formula_version="op_margin_indas_op_rep_over_rev_v1",
+        formula_version="op_margin_indas_proxy_over_rev_v1",
         metric_definition_note="Peer consolidated operating margin.",
         reporting_period="FY2027-Q2",
         comparison_period=None,
@@ -393,7 +394,7 @@ def test_fresh_v4_init_and_table_count_and_idempotency(tmp_path: Path) -> None:
     conn = open_connection(db_file)
     init_schema(conn)
 
-    assert get_schema_version(conn) == CURRENT_SCHEMA_VERSION == 4
+    assert get_schema_version(conn) == CURRENT_SCHEMA_VERSION == 5
     assert conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
     assert conn.execute("PRAGMA foreign_key_check;").fetchall() == []
 
@@ -404,12 +405,12 @@ def test_fresh_v4_init_and_table_count_and_idempotency(tmp_path: Path) -> None:
             "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'evidence_spans_fts_%'"
         ).fetchall()
     }
-    assert len(tables) == 10
+    assert len(tables) == 15
     assert "evidence_spans_fts" in tables
 
     assert migrate_bl04_v3_to_bl05_v4(conn) is False
     init_schema(conn)
-    assert get_schema_version(conn) == 4
+    assert get_schema_version(conn) == 5
     conn.close()
 
 
@@ -424,7 +425,7 @@ def test_populated_v3_database_migrates_cleanly_to_v4_and_preserves_exact_rows(
     pre_snapshot = _snapshot_bl04_tables(conn)
 
     assert migrate_bl04_v3_to_bl05_v4(conn) is True
-    assert get_schema_version(conn) == CURRENT_SCHEMA_VERSION
+    assert get_schema_version(conn) == BL05_V4_SCHEMA_VERSION
     assert conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
     assert conn.execute("PRAGMA foreign_key_check;").fetchall() == []
 
@@ -454,7 +455,7 @@ def test_v3_with_preexisting_claim_links_index_migrates_cleanly_to_v4(tmp_path: 
     pre_snapshot = _snapshot_bl04_tables(conn)
 
     assert migrate_bl04_v3_to_bl05_v4(conn) is True
-    assert get_schema_version(conn) == CURRENT_SCHEMA_VERSION == 4
+    assert get_schema_version(conn) == BL05_V4_SCHEMA_VERSION == 4
     assert conn.execute("PRAGMA foreign_key_check;").fetchall() == []
     assert _snapshot_bl04_tables(conn) == pre_snapshot
     conn.close()
@@ -463,27 +464,27 @@ def test_v3_with_preexisting_claim_links_index_migrates_cleanly_to_v4(tmp_path: 
 def test_populated_chained_v1_to_v4_via_direct_migration_and_init_schema(
     tmp_path: Path,
 ) -> None:
-    for runner_name, runner in (
-        ("direct_migrate", migrate_bl04_v3_to_bl05_v4),
-        ("init_schema", init_schema),
+    for runner_name, runner, expected_ver in (
+        ("direct_migrate", migrate_bl04_v3_to_bl05_v4, BL05_V4_SCHEMA_VERSION),
+        ("init_schema", init_schema, CURRENT_SCHEMA_VERSION),
     ):
         db_file = tmp_path / f"chained_v1_{runner_name}.sqlite3"
         _seed_legacy_v1_populated(db_file)
 
         conn = open_connection(db_file)
         assert get_schema_version(conn) == 0
-        pre_companies = [tuple(r) for r in conn.execute("SELECT * FROM companies ORDER BY company_id").fetchall()]
-        pre_docs = [tuple(r) for r in conn.execute("SELECT * FROM source_documents ORDER BY document_id").fetchall()]
+        pre_companies = [tuple(r) for r in conn.execute("SELECT company_id, legal_name, isin FROM companies ORDER BY company_id").fetchall()]
+        pre_docs = [tuple(r) for r in conn.execute("SELECT document_id, company_id, sha256_hash FROM source_documents ORDER BY document_id").fetchall()]
         pre_fact_ids = [r[0] for r in conn.execute("SELECT fact_id FROM financial_facts ORDER BY fact_id").fetchall()]
 
         runner(conn)
-        assert get_schema_version(conn) == CURRENT_SCHEMA_VERSION == 4
+        assert get_schema_version(conn) == expected_ver
         assert not conn.in_transaction
         assert conn.execute("PRAGMA foreign_key_check;").fetchall() == []
         conn.execute("INSERT INTO evidence_spans_fts(evidence_spans_fts) VALUES ('integrity-check');")
 
-        post_companies = [tuple(r) for r in conn.execute("SELECT * FROM companies ORDER BY company_id").fetchall()]
-        post_docs = [tuple(r) for r in conn.execute("SELECT * FROM source_documents ORDER BY document_id").fetchall()]
+        post_companies = [tuple(r) for r in conn.execute("SELECT company_id, legal_name, isin FROM companies ORDER BY company_id").fetchall()]
+        post_docs = [tuple(r) for r in conn.execute("SELECT document_id, company_id, sha256_hash FROM source_documents ORDER BY document_id").fetchall()]
         post_facts = {
             r["fact_id"]: (r["accounting_standard"], r["canonical_value_inr"])
             for r in conn.execute(
@@ -536,7 +537,7 @@ def test_v4_migration_rejects_active_caller_transaction_without_commit_or_rollba
     )
 
     assert migrate_bl04_v3_to_bl05_v4(conn) is True
-    assert get_schema_version(conn) == CURRENT_SCHEMA_VERSION
+    assert get_schema_version(conn) == BL05_V4_SCHEMA_VERSION
     conn.close()
 
 
@@ -601,7 +602,7 @@ def test_v4_migration_preserves_initial_fk_on_success(tmp_path: Path, initial_fk
     conn_ok.execute(f"PRAGMA foreign_keys = {'ON' if initial_fk else 'OFF'};")
 
     assert migrate_bl04_v3_to_bl05_v4(conn_ok) is True
-    assert get_schema_version(conn_ok) == CURRENT_SCHEMA_VERSION
+    assert get_schema_version(conn_ok) == BL05_V4_SCHEMA_VERSION
     assert int(conn_ok.execute("PRAGMA foreign_keys;").fetchone()[0]) == initial_fk
     conn_ok.close()
 
@@ -765,17 +766,19 @@ def test_v4_migration_cleanup_failure_does_not_mask_original_exception(
 def test_v4_migration_idempotency_checks_complete_schema(tmp_path: Path) -> None:
     # 1. Complete v4 schema with outdated user_version = 3 -> repairs user_version safely
     complete_db = tmp_path / "complete_outdated_ver.sqlite3"
+    _build_populated_v3_database(complete_db)
     conn1 = open_connection(complete_db)
-    init_schema(conn1)
+    assert migrate_bl04_v3_to_bl05_v4(conn1) is True
     conn1.execute("PRAGMA user_version = 3;")
     assert migrate_bl04_v3_to_bl05_v4(conn1) is False
-    assert get_schema_version(conn1) == CURRENT_SCHEMA_VERSION == 4
+    assert get_schema_version(conn1) == BL05_V4_SCHEMA_VERSION == 4
     conn1.close()
 
     # 2. Missing v4 parent unique index with user_version = 3 -> rejected without stamping v4
     missing_idx_db = tmp_path / "missing_idx.sqlite3"
+    _build_populated_v3_database(missing_idx_db)
     conn2 = open_connection(missing_idx_db)
-    init_schema(conn2)
+    assert migrate_bl04_v3_to_bl05_v4(conn2) is True
     conn2.execute("DROP INDEX idx_calcs_id_company;")
     conn2.execute("PRAGMA user_version = 3;")
     with pytest.raises(SchemaMigrationError, match="idx_calcs_id_company"):
@@ -785,8 +788,9 @@ def test_v4_migration_idempotency_checks_complete_schema(tmp_path: Path) -> None
 
     # 3. Missing v4 column on research_runs/claim_evidence_links -> rejected without stamping v4
     missing_col_db = tmp_path / "missing_col.sqlite3"
+    _build_populated_v3_database(missing_col_db)
     conn3 = open_connection(missing_col_db)
-    init_schema(conn3)
+    assert migrate_bl04_v3_to_bl05_v4(conn3) is True
     conn3.execute("PRAGMA foreign_keys = OFF;")
     conn3.execute("DROP TABLE research_runs;")
     conn3.execute(
@@ -1315,7 +1319,12 @@ def test_research_repository_atomic_rollback_and_nested_savepoint_behavior(
     # 2. Failed claim insertion INSIDE an active caller transaction preserves caller write
     conn.execute("BEGIN IMMEDIATE;")
     conn.execute(
-        "INSERT INTO companies VALUES ('comp_caller_1', 'Caller Keep 1', 'INE888A01001', 'CKEEP1', '500881', 'IT', 3, 'CONSOLIDATED', '2026-12-18T12:10:00Z')"
+        """
+        INSERT INTO companies (
+            company_id, legal_name, isin, nse_symbol, bse_scrip_code,
+            sector, fy_end_month, default_reporting_basis, created_at
+        ) VALUES ('comp_caller_1', 'Caller Keep 1', 'INE888A01001', 'CKEEP1', '500881', 'IT', 3, 'CONSOLIDATED', '2026-12-18T12:10:00Z')
+        """
     )
     with pytest.raises(sqlite3.IntegrityError):
         insert_research_run_with_claims(
@@ -1337,7 +1346,12 @@ def test_research_repository_atomic_rollback_and_nested_savepoint_behavior(
     # 3. Failed evidence-link insertion INSIDE an active caller transaction rolls back run+claims & keeps caller write
     conn.execute("BEGIN IMMEDIATE;")
     conn.execute(
-        "INSERT INTO companies VALUES ('comp_caller_2', 'Caller Keep 2', 'INE888A01002', 'CKEEP2', '500882', 'IT', 3, 'CONSOLIDATED', '2026-12-18T12:11:00Z')"
+        """
+        INSERT INTO companies (
+            company_id, legal_name, isin, nse_symbol, bse_scrip_code,
+            sector, fy_end_month, default_reporting_basis, created_at
+        ) VALUES ('comp_caller_2', 'Caller Keep 2', 'INE888A01002', 'CKEEP2', '500882', 'IT', 3, 'CONSOLIDATED', '2026-12-18T12:11:00Z')
+        """
     )
     with pytest.raises(sqlite3.IntegrityError):
         insert_research_run_with_claims(
@@ -1363,7 +1377,12 @@ def test_research_repository_atomic_rollback_and_nested_savepoint_behavior(
     # 4. Successful nested insertion INSIDE caller transaction commits with caller write
     conn.execute("BEGIN IMMEDIATE;")
     conn.execute(
-        "INSERT INTO companies VALUES ('comp_caller_3', 'Caller Keep 3', 'INE888A01003', 'CKEEP3', '500883', 'IT', 3, 'CONSOLIDATED', '2026-12-18T12:12:00Z')"
+        """
+        INSERT INTO companies (
+            company_id, legal_name, isin, nse_symbol, bse_scrip_code,
+            sector, fy_end_month, default_reporting_basis, created_at
+        ) VALUES ('comp_caller_3', 'Caller Keep 3', 'INE888A01003', 'CKEEP3', '500883', 'IT', 3, 'CONSOLIDATED', '2026-12-18T12:12:00Z')
+        """
     )
     insert_research_run_with_claims(
         conn,

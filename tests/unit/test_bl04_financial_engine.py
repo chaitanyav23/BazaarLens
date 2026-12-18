@@ -314,10 +314,16 @@ def test_sqlite_rejects_cross_company_cross_basis_inputs_and_identity_collisions
     with pytest.raises(sqlite3.IntegrityError):
         conn.execute(
             """
-            INSERT INTO calculated_metrics VALUES (
+            INSERT INTO calculated_metrics (
+                calc_id, company_id, reporting_basis, accounting_basis,
+                calc_metric_code, formula_lineage_id, formula_version,
+                metric_definition_note, reporting_period, comparison_period,
+                comparison_period_key, formula_expression, computation_status,
+                output_value, output_unit, computed_at
+            ) VALUES (
                 'calc_dup', 'comp_infy', 'CONSOLIDATED', 'CROSS_STANDARD',
-                'OPERATING_MARGIN_PCT', 'op_margin_ifrs_op_rep_over_rev_v1',
-                'dup', 'FY2026-Q4', NULL, 'x', 'COMPUTED', '21.00', 'PERCENT', '2026-12-18T10:00:00Z'
+                'OPERATING_MARGIN_PCT', 'op_margin_ifrs_op_rep_over_rev', 'op_margin_ifrs_op_rep_over_rev_v1',
+                'dup', 'FY2026-Q4', NULL, '', 'x', 'COMPUTED', '21.00', 'PERCENT', '2026-12-18T10:00:00Z'
             )
             """
         )

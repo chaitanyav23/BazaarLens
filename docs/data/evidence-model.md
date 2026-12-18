@@ -1,16 +1,16 @@
 # Bazaar Lens — Data and Evidence Model Specification
 
 **Document ID:** `BL-DATA-001`
-**Version:** `1.2.0` (BL-02.1 — Minimal 9-Table `STRICT` Schema + Composite Provenance FKs)
-**Date:** 17 December 2026
-**Status:** Active Data & Evidence Model (Implemented & Migrated in `BL-02.1`; Populated for Infosys in `BL-03`)
+**Version:** `2.0.0` (FA-3 / Schema v5 — 14 Physical `STRICT` Tables + `FTS5` + Formula Lineage & Lifecycle Governance)
+**Date:** 18 December 2026
+**Status:** Active Schema Specification (`user_version = 5` implemented; persistent DB migration pending separate authorisation)
 **Companion Documents:** [architecture.md](../architecture/architecture.md) · [PRD.md](../product/PRD.md)
 
 ---
 
 ## 1. Design Goal: Minimum Schema with Unbroken Provenance
 
-For the 24–25 December 2026 prototype, the database schema is stripped down to the **minimum 9 physical relational `STRICT` tables (+ 1 `FTS5` virtual table)** required to execute the primary 8-step workflow while enforcing four structural rules:
+For the Schema v5 architecture (`BL-05` / `FA-3`), the database preserves every `BL-02.1`–`BL-05.1` provenance invariant across **14 physical relational `STRICT` tables (+ 1 `FTS5` virtual table)** while adding calculation lineage, lifecycle immutability, honest failure semantics, WAL backup gates, and LAN/sync foundations:
 
 1. **No Orphaned or Cross-Contaminated Financial Facts:** `evidence_spans` enforces a composite `FOREIGN KEY (document_id, company_id)` against `source_documents(document_id, company_id)`, and `financial_facts` enforces both `FOREIGN KEY (document_id, company_id)` and `FOREIGN KEY (evidence_span_id, document_id, company_id)` against `evidence_spans(span_id, document_id, company_id)` (`ON DELETE RESTRICT`). SQLite structurally rejects any cross-company or cross-document provenance mismatch even under direct SQL writes.
 2. **Dedicated Section-Level Classification:** `evidence_spans.section_role` stores constrained section roles (`STATUTORY_FINANCIAL_STATEMENT`, `BUNDLED_PRESS_RELEASE`, `BUNDLED_FACT_SHEET`, `PRESENTATION_SLIDE`, `ANNUAL_REPORT_MDA`, `FOOTNOTE_OR_NOTE`, `UNCLASSIFIED` default) while `evidence_spans.section_heading` stores the clean human-readable heading—allowing bundled filings (such as Infosys NSE Board Meeting Outcome PDFs) to retain a single authoritative `source_documents.document_id` and enabling SQL-level `section_role` filtering before `LIMIT`/`OFFSET`.
@@ -63,14 +63,22 @@ erDiagram
 
 ## 4. SQLite (`WAL` + `STRICT`) + `FTS5` Schema (`v0.1`)
 
-Connection initialisation pragma contract:
+Connection initialisation pragma contract (enforced and read-back verified in `open_connection()`):
 ```sql
-PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
+PRAGMA recursive_triggers = ON;
+PRAGMA busy_timeout = 10000;
+PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 ```
 
-### 4.1 Core Tables (`9 Physical STRICT Relational Tables + 1 FTS5 Virtual Table`)
+### 4.1 Core & Application Tables (`14 Physical STRICT Relational Tables + 1 FTS5 Virtual Table`)
+
+Tables 1–9 preserve all evidence provenance rules and composite company/document FKs, while Schema v5 adds:
+- **Document lifecycle & optimistic concurrency:** `row_version` and `updated_at` on `companies`, `source_documents`, `financial_facts`, `users`, `processing_jobs`, `app_settings`; `source_documents.lifecycle_status` (`ACTIVE`, `ARCHIVED`, `SUPERSEDED`) and composite self-FK `(superseded_by_document_id, company_id)`.
+- **Calculation lineage, revisions & terminal immutability (`calculated_metrics`):** separates `formula_lineage_id` (registry-backed via `BL04_FORMULA_REGISTRY`), `formula_version`, and `calc_revision`; uses `comparison_period_key TEXT NOT NULL DEFAULT '' CHECK (comparison_period_key = COALESCE(comparison_period, ''))` in a `DEFERRABLE INITIALLY DEFERRED` 8-column composite supersession FK; enforces `ACTIVE` / `SUPERSEDED` / `RETIRED` terminal immutability and prohibits SQLite `REPLACE` conflict resolution via Triggers `T1`–`T11` and repository policy.
+- **FA-4 Honest-Failure Research Runs:** `research_runs` removes `DETERMINISTIC_FALLBACK` and `COMPLETED_DETERMINISTIC_FALLBACK`, retaining only `LLM_SYNTHESIS` / `DETERMINISTIC_ONLY` and `COMPLETED_CHECKS_PASSED` / `COMPLETED_WITH_DOWNGRADES` / `COMPLETED_DETERMINISTIC_ONLY` / `FAILED`, plus `initiated_by_user_id`.
+- **Tables 10–14:** `users`, `sessions` (hash-only `token_sha256` and `csrf_token_sha256`), `processing_jobs`, `app_settings` (with protected `system.change_events_watermark`), and `change_events` (bounded `<= 4096` UTF-8 bytes payload log for SSE replay and post-backup-restore `resync_required` detection).
 
 ```sql
 -- 1. Companies (Scoped to Non-BFSI Corporations in v0.1)
@@ -354,12 +362,13 @@ To keep the December prototype lean, the following schema structures are intenti
 
 ---
 
-## 6. Schema Versioning & `BL-02 → BL-02.1` Migration Approach
+## 6. Schema Versioning & `v1 -> v2 -> v3 -> v4 -> v5` Migration Approach
 
-Schema versions are tracked natively via SQLite's `PRAGMA user_version` (`CURRENT_SCHEMA_VERSION = 2` for `BL-02.1`), avoiding any extra metadata tables and preserving the exact **9 physical `STRICT` relational tables + 1 `FTS5` virtual table** footprint.
+Schema versions are tracked natively via SQLite's `PRAGMA user_version` (`CURRENT_SCHEMA_VERSION = 5` in `backend/app/db/migrations.py`), spanning **14 physical `STRICT` relational tables + 1 `FTS5` virtual table**. See [backend/app/db/schema.sql](../../backend/app/db/schema.sql) for authoritative Schema v5 DDL.
 
-- **Fresh Database:** `init_schema(conn)` applies `backend/app/db/schema.sql` directly and stamps `PRAGMA user_version = 2`.
-- **Existing `BL-02` Database (`user_version = 0`):** Because SQLite `ALTER TABLE` cannot add composite `UNIQUE`/`FOREIGN KEY` constraints or modify `CHECK` constraints in place, `backend/app/db/migrations.py` (`migrate_bl02_to_bl02_1`) executes an atomic table-rebuild transaction over `source_documents`, `evidence_spans`, and `financial_facts`:
-  1. Extracts any legacy `BL-02` bracket-prefixed `section_heading` into `section_role` + clean human-readable `section_heading`; any unprefixed or `NULL` legacy heading is assigned `section_role = 'UNCLASSIFIED'` (never silently defaulted to `'STATUTORY_FINANCIAL_STATEMENT'`).
-  2. Rebuilds `evidence_spans_fts` and its three sync triggers (`trg_evidence_spans_fts_ai/ad/au`).
-  3. Runs `PRAGMA foreign_key_check` prior to `COMMIT`; any pre-existing cross-company or cross-document provenance violation aborts and rolls back atomically.
+- **Fresh Database:** `init_schema(conn)` applies [backend/app/db/schema.sql](../../backend/app/db/schema.sql), verifies mandatory connection PRAGMAs (`foreign_keys=ON`, `recursive_triggers=ON`, `busy_timeout=10000`, `WAL`, `synchronous=NORMAL`), and stamps `PRAGMA user_version = 5`.
+- **Incremental Migrations (`v1 -> v2 -> v3 -> v4 -> v5`):**
+  - `migrate_bl02_to_bl02_1`: extracts legacy bracketed `section_role` prefixes deterministically (defaulting unknown entries to `'UNCLASSIFIED'`).
+  - `migrate_bl02_1_to_bl04_v3`: backfills `accounting_standard` strictly deterministically without silent defaults and rebuilds `calculated_metrics` / `calculated_metric_inputs`.
+  - `migrate_bl04_v3_to_bl05_v4`: upgrades research tables to composite provenance FKs, single-anchor XOR checks, and provenance-pairing checks.
+  - `migrate_bl05_v4_to_v5` (and `init_schema()` on any existing DB): rejects active caller transactions upfront, captures original `user_version` and connection PRAGMAs (`foreign_keys`, `recursive_triggers`, `journal_mode`) before any DDL, creates and verifies a WAL-safe online SQLite backup (`sqlite3.Connection.backup()`) at that original `user_version` **before running any chained migration stage (`v1 -> v2 -> v3 -> v4 -> v5`)**, aborts cleanly if backup creation/verification fails, protects the entire chain all-or-nothing (restoring from the verified pre-upgrade backup while preserving the backup file intact if any downstream stage fails), refuses legacy `DETERMINISTIC_FALLBACK` rows, deterministically resolves `formula_lineage_id` from `BL04_FORMULA_REGISTRY`, rebuilds tables atomically inside `BEGIN IMMEDIATE`, installs Triggers `T1`–`T11`, verifies `PRAGMA foreign_key_check` and `FTS5` integrity, and restores initial connection PRAGMAs without masking exceptions.

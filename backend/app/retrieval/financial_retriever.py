@@ -15,6 +15,12 @@ from decimal import Decimal
 from typing import Any
 
 from app.core.section_classification import BundledSectionRole
+from app.core.formula_registry import (
+    BL04_FORMULA_REGISTRY,
+    FormulaLifecycleStatus,
+    SelectionTier,
+    lookup_formula_spec,
+)
 from app.engine.models import ComputationStatus, FactCandidate
 from app.engine.selector import parse_decimal_text, period_sort_key, resolve_series
 from app.retrieval.financial_models import (
@@ -23,6 +29,7 @@ from app.retrieval.financial_models import (
     CalculatedMetricInputProvenance,
     CombinedEvidenceBundle,
     ConfirmingFactRef,
+    DefinitionSelectionMode,
     EpistemicClass,
     FactAbstentionKind,
     FinancialEvidenceGap,
@@ -32,6 +39,8 @@ from app.retrieval.financial_models import (
     FinancialRetrievalRequest,
     FinancialRetrievalResponse,
     MetricOriginKind,
+    PrimarySelectionAbstention,
+    PrimarySelectionStatus,
     StructuredCalculatedMetric,
     StructuredFinancialFact,
 )
@@ -39,24 +48,13 @@ from app.retrieval.fts_retriever import build_corpus_coverage, search_evidence
 from app.retrieval.models import CorpusCoverage, EvidenceGapType, RetrievalSearchRequest
 
 BL04_FORMULA_ORIGIN_REGISTRY: dict[tuple[str, str], MetricOriginKind] = {
-    ("REVENUE_YOY_PCT", "growth_pct_direct_fact_v1"): MetricOriginKind.DERIVED_FROM_REPORTED_COMPONENTS,
-    ("REVENUE_QOQ_PCT", "growth_pct_direct_fact_v1"): MetricOriginKind.DERIVED_FROM_REPORTED_COMPONENTS,
-    ("PAT_YOY_PCT", "growth_pct_direct_fact_v1"): MetricOriginKind.DERIVED_FROM_REPORTED_COMPONENTS,
-    ("PAT_QOQ_PCT", "growth_pct_direct_fact_v1"): MetricOriginKind.DERIVED_FROM_REPORTED_COMPONENTS,
-    ("OP_PROFIT_YOY_PCT", "op_growth_pct_ifrs_rep_v1"): MetricOriginKind.DERIVED_FROM_REPORTED_COMPONENTS,
-    ("OP_PROFIT_QOQ_PCT", "op_growth_pct_ifrs_rep_v1"): MetricOriginKind.DERIVED_FROM_REPORTED_COMPONENTS,
-    ("OPERATING_MARGIN_PCT", "op_margin_ifrs_op_rep_over_rev_v1"): MetricOriginKind.DERIVED_FROM_REPORTED_COMPONENTS,
-    ("OP_MARGIN_YOY_BPS", "op_margin_bps_ifrs_rep_v1"): MetricOriginKind.DERIVED_FROM_REPORTED_COMPONENTS,
-    ("OP_MARGIN_QOQ_BPS", "op_margin_bps_ifrs_rep_v1"): MetricOriginKind.DERIVED_FROM_REPORTED_COMPONENTS,
-    ("EBITDA_DERIVED", "ebitda_from_ifrs_op_rep_plus_indas_da_v1"): MetricOriginKind.DERIVED_PROXY_NOT_COMPANY_REPORTED,
-    ("EBITDA_DERIVED", "ebitda_from_indas_op_proxy_plus_da_v1"): MetricOriginKind.DERIVED_PROXY_NOT_COMPANY_REPORTED,
-    ("OPERATING_PROFIT_DERIVED", "op_profit_indas_pbt_ex_proxy_v1"): MetricOriginKind.DERIVED_PROXY_NOT_COMPANY_REPORTED,
-    ("OPERATING_MARGIN_PCT", "op_margin_indas_proxy_over_rev_v1"): MetricOriginKind.DERIVED_PROXY_NOT_COMPANY_REPORTED,
-    ("OP_MARGIN_YOY_BPS", "op_margin_bps_indas_proxy_v1"): MetricOriginKind.DERIVED_PROXY_NOT_COMPANY_REPORTED,
-    ("OP_MARGIN_QOQ_BPS", "op_margin_bps_indas_proxy_v1"): MetricOriginKind.DERIVED_PROXY_NOT_COMPANY_REPORTED,
-    ("OP_PROFIT_YOY_PCT", "op_growth_pct_indas_proxy_v1"): MetricOriginKind.DERIVED_PROXY_NOT_COMPANY_REPORTED,
-    ("OP_PROFIT_QOQ_PCT", "op_growth_pct_indas_proxy_v1"): MetricOriginKind.DERIVED_PROXY_NOT_COMPANY_REPORTED,
+    key: MetricOriginKind(spec.metric_origin_value)
+    for key, spec in BL04_FORMULA_REGISTRY.items()
 }
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table_name});").fetchall()}
 
 EVIDENTIARY_BOUNDARY_NOTICE = (
     "Structured financial figures and documentary text passages are maintained in strictly separated "
@@ -72,10 +70,14 @@ def classify_calculated_metric_origin(
     formula_version: str,
 ) -> MetricOriginKind:
     """Classify a BL-04 metric formula strictly via explicit registry lookup (no heuristics)."""
-    return BL04_FORMULA_ORIGIN_REGISTRY.get(
-        (calc_metric_code, formula_version),
-        MetricOriginKind.UNCLASSIFIED_DERIVED_FORMULA,
+    spec = lookup_formula_spec(
+        calc_metric_code,
+        formula_version,
+        registry=BL04_FORMULA_REGISTRY,
     )
+    if spec is not None:
+        return MetricOriginKind(spec.metric_origin_value)
+    return MetricOriginKind.UNCLASSIFIED_DERIVED_FORMULA
 
 
 def _in_clause(column: str, values: list[str], params: list[Any]) -> str:
@@ -241,6 +243,8 @@ def _fetch_raw_fact_rows(
 
     clauses = ["ff.company_id = ?", "ff.reporting_basis = ?"]
     params: list[Any] = [request.company_id, request.reporting_basis]
+    if "lifecycle_status" in _table_columns(conn, "source_documents") and not request.include_archived_documents:
+        clauses.append("(sd.document_id IS NULL OR sd.lifecycle_status = 'ACTIVE')")
     if valid_req_periods is not None:
         clauses.append(_in_clause("ff.reporting_period", valid_req_periods, params))
     if request.metric_codes is not None:
@@ -361,15 +365,28 @@ def _fetch_calculated_metric_rows(
         return [], {}, {}, {}
     if request.calc_metric_codes is not None and not request.calc_metric_codes:
         return [], {}, {}, {}
+    if request.formula_lineage_ids is not None and not request.formula_lineage_ids:
+        return [], {}, {}, {}
     if request.accounting_bases is not None and not request.accounting_bases:
         return [], {}, {}, {}
 
+    cm_cols = _table_columns(conn, "calculated_metrics")
+    has_calc_v5 = {"formula_lineage_id", "calc_revision", "lifecycle_status"}.issubset(cm_cols)
+
     clauses = ["cm.company_id = ?", "cm.reporting_basis = ?"]
     params: list[Any] = [request.company_id, request.reporting_basis]
+    if has_calc_v5:
+        clauses.append("cm.lifecycle_status = 'ACTIVE'")
+        v5_select = ", cm.formula_lineage_id, cm.calc_revision, cm.lifecycle_status"
+    else:
+        v5_select = ""
+
     if valid_req_periods is not None:
         clauses.append(_in_clause("cm.reporting_period", valid_req_periods, params))
     if request.calc_metric_codes is not None:
         clauses.append(_in_clause("cm.calc_metric_code", request.calc_metric_codes, params))
+    if request.formula_lineage_ids is not None and has_calc_v5:
+        clauses.append(_in_clause("cm.formula_lineage_id", request.formula_lineage_ids, params))
     if request.accounting_bases is not None:
         clauses.append(_in_clause("cm.accounting_basis", request.accounting_bases, params))
 
@@ -380,12 +397,21 @@ def _fetch_calculated_metric_rows(
             cm.calc_metric_code, cm.formula_version, cm.metric_definition_note,
             cm.reporting_period, cm.comparison_period, cm.formula_expression,
             cm.computation_status, cm.output_value, cm.output_unit, cm.computed_at
+            {v5_select}
         FROM calculated_metrics AS cm
         WHERE {' AND '.join(clauses)}
         ORDER BY cm.calc_id ASC
         """,
         params,
     ).fetchall()
+    if request.formula_lineage_ids is not None and not has_calc_v5:
+        wanted = set(request.formula_lineage_ids)
+        filtered: list[sqlite3.Row] = []
+        for mr in metric_rows:
+            spec = lookup_formula_spec(str(mr["calc_metric_code"]), str(mr["formula_version"]))
+            if spec is not None and spec.formula_lineage_id in wanted:
+                filtered.append(mr)
+        metric_rows = filtered
     if not metric_rows:
         return [], {}, {}, {}
 
@@ -561,10 +587,13 @@ def _fetch_basis_db_snapshot(
     *,
     company_id: str,
     reporting_basis: str,
+    include_archived_documents: bool = False,
 ) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str]]:
     """Load unfiltered statutory fact metrics and calculated metrics per period for gap analysis."""
+    has_doc_v5 = "lifecycle_status" in _table_columns(conn, "source_documents")
+    doc_filter = "AND sd.lifecycle_status = 'ACTIVE'" if (has_doc_v5 and not include_archived_documents) else ""
     fact_rows = conn.execute(
-        """
+        f"""
         SELECT ff.reporting_period, ff.metric_code, ff.accounting_standard
         FROM financial_facts AS ff
         JOIN source_documents AS sd
@@ -574,6 +603,7 @@ def _fetch_basis_db_snapshot(
         WHERE ff.company_id = ?
           AND ff.reporting_basis = ?
           AND es.section_role = ?
+          {doc_filter}
         """,
         (company_id, reporting_basis, _STATUTORY_ROLE),
     ).fetchall()
@@ -584,11 +614,14 @@ def _fetch_basis_db_snapshot(
         statutory_by_period[str(r["reporting_period"])].add(str(r["metric_code"]))
         standards_seen.add(str(r["accounting_standard"]))
 
+    has_calc_v5 = "lifecycle_status" in _table_columns(conn, "calculated_metrics")
+    calc_filter = "AND lifecycle_status = 'ACTIVE'" if has_calc_v5 else ""
     calc_rows = conn.execute(
-        """
+        f"""
         SELECT reporting_period, calc_metric_code
         FROM calculated_metrics
         WHERE company_id = ? AND reporting_basis = ?
+          {calc_filter}
         """,
         (company_id, reporting_basis),
     ).fetchall()
@@ -639,7 +672,10 @@ def _classify_financial_gaps(
         )
 
     statutory_by_period, calcs_by_period, standards_seen = _fetch_basis_db_snapshot(
-        conn, company_id=request.company_id, reporting_basis=request.reporting_basis
+        conn,
+        company_id=request.company_id,
+        reporting_basis=request.reporting_basis,
+        include_archived_documents=request.include_archived_documents,
     )
 
     # Rules 3 & 4: Evaluate period-level absence before any metric-level non-disclosure checks
@@ -801,7 +837,11 @@ def retrieve_financial_evidence(
     request: FinancialRetrievalRequest,
 ) -> FinancialRetrievalResponse:
     """Retrieve deterministic BL-03 facts and BL-04 metrics strictly read-only."""
-    coverage = build_corpus_coverage(conn, company_id=request.company_id)
+    coverage = build_corpus_coverage(
+        conn,
+        company_id=request.company_id,
+        include_archived_documents=request.include_archived_documents,
+    )
 
     valid_req_periods: list[str] | None = None
     excluded_req_periods: list[str] = []
@@ -935,11 +975,18 @@ def retrieve_financial_evidence(
     ) = _fetch_calculated_metric_rows(conn, request, valid_req_periods)
     computed_metrics: list[StructuredCalculatedMetric] = []
     abstained_metrics: list[StructuredCalculatedMetric] = []
+    primary_selection_abstentions: list[PrimarySelectionAbstention] = []
     unclassified_count = 0
+    stale_deprecated_count = 0
     persisted_links_total = 0
     inputs_hydrated = 0
     unresolved_links_total = 0
     incomplete_provenance_count = 0
+    stale_deprecated_notices: list[str] = []
+
+    has_calc_v5 = {"formula_lineage_id", "calc_revision", "lifecycle_status"}.issubset(
+        _table_columns(conn, "calculated_metrics")
+    )
 
     for mr in metric_rows:
         calc_id = str(mr["calc_id"])
@@ -950,7 +997,28 @@ def retrieve_financial_evidence(
 
         code = str(mr["calc_metric_code"])
         formula_ver = str(mr["formula_version"])
+        spec = lookup_formula_spec(code, formula_ver)
         origin = classify_calculated_metric_origin(code, formula_ver)
+        is_stale_deprecated = (
+            spec is not None and spec.lifecycle_status == FormulaLifecycleStatus.DEPRECATED
+        )
+        if is_stale_deprecated:
+            stale_deprecated_count += 1
+            stale_deprecated_notices.append(
+                f"Stale deprecated formula abstention: active calculation '{calc_id}' uses deprecated "
+                f"formula ({code}, {formula_ver}) and was withheld as UNRESOLVED_UNCERTAINTY."
+            )
+
+        lineage_id = (
+            str(mr["formula_lineage_id"])
+            if has_calc_v5
+            else (spec.formula_lineage_id if spec is not None else None)
+        )
+        calc_revision = int(mr["calc_revision"]) if has_calc_v5 else 1
+        row_lifecycle = str(mr["lifecycle_status"]) if has_calc_v5 else "ACTIVE"
+        selection_tier = spec.selection_tier.value if spec is not None else None
+        coexistence_group = spec.coexistence_group if spec is not None else None
+
         calc_inputs = inputs_by_calc.get(calc_id, [])
         expected_links = persisted_count_by_calc.get(calc_id, 0)
         hydrated_links = len(calc_inputs)
@@ -961,8 +1029,14 @@ def retrieve_financial_evidence(
             unresolved_reasons.append(
                 "Zero persisted calculated_metric_inputs rows exist for this COMPUTED calculation."
             )
+        if is_stale_deprecated:
+            unresolved_reasons.append(
+                f"Formula ({code}, {formula_ver}) is marked DEPRECATED in formula registry."
+            )
 
-        input_provenance_complete = (hydrated_links == expected_links) and (not unresolved_reasons)
+        input_provenance_complete = (hydrated_links == expected_links) and (
+            not any(r for r in unresolved_reasons if "DEPRECATED" not in r)
+        )
         persisted_links_total += expected_links
         inputs_hydrated += hydrated_links
         unresolved_links_total += expected_links - hydrated_links
@@ -974,6 +1048,7 @@ def retrieve_financial_evidence(
         is_computed_valid = (
             comp_status == ComputationStatus.COMPUTED
             and origin != MetricOriginKind.UNCLASSIFIED_DERIVED_FORMULA
+            and not is_stale_deprecated
             and input_provenance_complete
         )
         if origin == MetricOriginKind.UNCLASSIFIED_DERIVED_FORMULA:
@@ -988,7 +1063,12 @@ def retrieve_financial_evidence(
             reporting_basis=mr["reporting_basis"],  # type: ignore[arg-type]
             accounting_basis=str(mr["accounting_basis"]),
             calc_metric_code=code,
+            formula_lineage_id=lineage_id,
             formula_version=formula_ver,
+            calc_revision=calc_revision,
+            lifecycle_status=row_lifecycle,  # type: ignore[arg-type]
+            selection_tier=selection_tier,
+            coexistence_group=coexistence_group,
             formula_expression=str(mr["formula_expression"]),
             metric_definition_note=str(mr["metric_definition_note"]),
             reporting_period=str(mr["reporting_period"]),
@@ -1011,9 +1091,74 @@ def retrieve_financial_evidence(
         elif (
             request.include_abstained_metrics
             or origin == MetricOriginKind.UNCLASSIFIED_DERIVED_FORMULA
+            or is_stale_deprecated
             or not input_provenance_complete
         ):
             abstained_metrics.append(metric_obj)
+
+    primary_notices: list[str] = []
+    if request.definition_selection_mode == DefinitionSelectionMode.PRIMARY_ONLY:
+        buckets: dict[tuple[str, str, str, str, str | None], list[StructuredCalculatedMetric]] = defaultdict(list)
+        for m in computed_metrics:
+            buckets[(m.reporting_basis, m.accounting_basis, m.calc_metric_code, m.reporting_period, m.comparison_period)].append(m)
+
+        selected_computed: list[StructuredCalculatedMetric] = []
+        for b_key, b_items in sorted(
+            buckets.items(),
+            key=lambda kv: (kv[0][0], kv[0][1], kv[0][2], kv[0][3], kv[0][4] or ""),
+        ):
+            primaries = [
+                m for m in b_items if m.selection_tier == SelectionTier.PRIMARY_REPORTED_COMPONENT.value
+            ]
+            if len(primaries) == 1:
+                selected_computed.append(
+                    primaries[0].model_copy(
+                        update={
+                            "is_primary_definition": True,
+                            "primary_selection_status": PrimarySelectionStatus.SELECTED,
+                        }
+                    )
+                )
+            elif len(primaries) == 0 and len(b_items) == 1:
+                selected_computed.append(
+                    b_items[0].model_copy(
+                        update={
+                            "is_primary_definition": True,
+                            "primary_selection_status": PrimarySelectionStatus.SELECTED,
+                        }
+                    )
+                )
+            else:
+                reason = (
+                    f"PRIMARY_ONLY selection abstained for bucket {b_key}: found {len(b_items)} competing "
+                    f"active definitions ({[m.formula_lineage_id or m.formula_version for m in b_items]}) "
+                    "without a single unique PRIMARY_REPORTED_COMPONENT; lexical tie-breaking is prohibited."
+                )
+                primary_notices.append(reason)
+                primary_selection_abstentions.append(
+                    PrimarySelectionAbstention(
+                        reporting_basis=b_key[0],  # type: ignore[arg-type]
+                        accounting_basis=b_key[1],
+                        calc_metric_code=b_key[2],
+                        reporting_period=b_key[3],
+                        comparison_period=b_key[4],
+                        primary_selection_status=PrimarySelectionStatus.AMBIGUOUS_MULTIPLE_DEFINITIONS,
+                        candidate_calc_ids=[m.calc_id for m in b_items],
+                        candidate_lineage_ids=[m.formula_lineage_id or m.formula_version for m in b_items],
+                        reason=reason,
+                    )
+                )
+                for m in b_items:
+                    abstained_metrics.append(
+                        m.model_copy(
+                            update={
+                                "epistemic_class": EpistemicClass.UNRESOLVED_UNCERTAINTY,
+                                "is_primary_definition": False,
+                                "primary_selection_status": PrimarySelectionStatus.AMBIGUOUS_MULTIPLE_DEFINITIONS,
+                            }
+                        )
+                    )
+        computed_metrics = selected_computed
 
     def _calc_sort_key(m: StructuredCalculatedMetric) -> tuple[int, int, str, str, str, str]:
         p_fy, p_ord = period_sort_key(m.reporting_period)
@@ -1028,6 +1173,8 @@ def retrieve_financial_evidence(
         computed_metrics=computed_metrics,
         abstained_metrics=abstained_metrics,
     )
+    notices.extend(stale_deprecated_notices)
+    notices.extend(primary_notices)
     gaps = _classify_financial_gaps(
         conn,
         request=request,
@@ -1059,6 +1206,7 @@ def retrieve_financial_evidence(
         reported_facts=reported_facts,
         computed_metrics=computed_metrics,
         abstained_metrics=abstained_metrics,
+        primary_selection_abstentions=primary_selection_abstentions,
         fact_abstentions=fact_abstentions,
         definition_and_scope_notices=notices,
         evidence_gaps=gaps,
@@ -1073,6 +1221,7 @@ def retrieve_financial_evidence(
             computed_metrics_returned=len(computed_metrics),
             abstained_metrics_returned=len(abstained_metrics),
             unclassified_formula_metrics_count=unclassified_count,
+            stale_deprecated_metrics_count=stale_deprecated_count,
             persisted_input_links_scanned=persisted_links_total,
             input_provenance_links_hydrated=inputs_hydrated,
             unresolved_input_links_count=unresolved_links_total,

@@ -429,10 +429,19 @@ def build_corpus_coverage(
     conn: sqlite3.Connection,
     *,
     company_id: str,
+    include_archived_documents: bool = False,
 ) -> CorpusCoverage:
     """Inspect registered documents and indexed span counts for a company."""
+    has_doc_v5 = "lifecycle_status" in {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(source_documents);").fetchall()
+    }
+    doc_filter = (
+        "AND sd.lifecycle_status = 'ACTIVE'"
+        if (has_doc_v5 and not include_archived_documents)
+        else ""
+    )
     doc_rows = conn.execute(
-        """
+        f"""
         SELECT
             sd.document_id, sd.original_filename, sd.document_type,
             sd.reporting_period, sd.financial_year, sd.reporting_basis_scope,
@@ -446,6 +455,7 @@ def build_corpus_coverage(
             GROUP BY document_id
         ) AS sc ON sc.document_id = sd.document_id
         WHERE sd.company_id = ?
+          {doc_filter}
         ORDER BY sd.published_at DESC, sd.document_id ASC
         """,
         (company_id, company_id),
@@ -649,7 +659,11 @@ def search_evidence(
 ) -> RetrievalSearchResponse:
     """Execute hardened, read-only weighted FTS5 search with diagnostics and partition context."""
     parsed_query = parse_fts5_query(request.query)
-    coverage = build_corpus_coverage(conn, company_id=request.company_id)
+    coverage = build_corpus_coverage(
+        conn,
+        company_id=request.company_id,
+        include_archived_documents=request.include_archived_documents,
+    )
 
     def _empty_response(
         *,
@@ -713,6 +727,12 @@ def search_evidence(
         "es.company_id = ?",
     ]
     params: list[Any] = [parsed_query.fts5_match_expr, request.company_id]
+
+    has_doc_v5 = "lifecycle_status" in {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(source_documents);").fetchall()
+    }
+    if has_doc_v5 and not request.include_archived_documents:
+        where_clauses.append("sd.lifecycle_status = 'ACTIVE'")
 
     if request.document_ids is not None:
         where_clauses.append(f"es.document_id IN ({','.join('?' for _ in request.document_ids)})")

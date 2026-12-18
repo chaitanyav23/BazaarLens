@@ -1,9 +1,9 @@
 # Bazaar Lens — Technical Architecture Specification
 
 **Document ID:** `BL-ARCH-001`
-**Version:** `1.2.0` (Status Reconciled Post-`BL-03` — 17 December 2026)
-**Date:** 17 December 2026
-**Status:** Active Specification (`BL-01`–`BL-03` Implemented; `BL-04`+ Pending Authorisation)
+**Version:** `1.3.0` (Updated for FA-3 Schema v5 Storage, Backup & CSRF Architecture)
+**Date:** 18 December 2026
+**Status:** Active Specification (`BL-01`–`BL-05.3` & `FA-1` Accepted; `FA-3` Schema v5 Code Implemented Pending Real DB Migration Authorisation)
 **Companion Documents:** [PRD.md](../product/PRD.md) · [evidence-model.md](../data/evidence-model.md) · [scope-and-exclusions.md](../product/scope-and-exclusions.md)
 
 ---
@@ -129,7 +129,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **Frontend** | Next.js + TypeScript + `react-pdf` (`PDF.js`) | Single cohesive workspace view + split-screen PDF Evidence Drawer; no auth walls or multi-page dashboard sprawl. |
 | **Backend** | FastAPI + Python 3.12 + Pydantic v2 | Direct synchronous/async service calls; zero background task queues (Celery/Redis excluded). |
-| **Database & Search** | SQLite (`WAL`, `STRICT`) + `FTS5` | Reduced to the minimal 9 physical relational tables + 1 `FTS5` virtual table ([evidence-model.md](../data/evidence-model.md)) with composite provenance FKs, dedicated `section_role` SQL filtering, and `FTS5` indexing `evidence_spans` directly. Vector DB excluded unless justified by measured retrieval gaps. |
+| **Database & Search** | SQLite (`WAL`, `STRICT`) + `FTS5` | **14 physical `STRICT` relational tables + 1 `FTS5` virtual table** ([evidence-model.md](../data/evidence-model.md)) under Schema v5 (`foreign_keys = ON`, `recursive_triggers = ON`, `busy_timeout = 10000`, `WAL`, `synchronous = NORMAL` verified in `open_connection()`), with WAL-safe `sqlite3.Connection.backup()` verification (`backend/app/db/backup.py`), formula-lineage registry (`BL04_FORMULA_REGISTRY`), Triggers `T1`–`T11`, `change_events` SSE replay/watermark pruning, and explicit `BL_TRUSTED_ORIGINS` CSRF origin & hash-only token/scrypt security foundation (`backend/app/core/security.py`). Single-worker write serialization required; vector DB excluded. |
 | **PDF Parsing** | `PyMuPDF` + `pdfplumber` | Primary extraction path for `v0.1`. Opportunistic NSE/BSE XBRL parsing kept as `P1` (deferred past initial submission slice). OCR deferred. |
 | **Financial Math** | Python `decimal.Decimal` | Scoped strictly to the 5 core non-BFSI metrics (`Revenue`, `Operating Profit/EBITDA`, `PAT`, `Operating Margin`, `YoY/QoQ`). |
 | **LLM Integration** | Thin `LLMProvider` Python Protocol | Implements **one configured provider adapter** initially (pending founder selection). Multi-provider adapters and automated failover deferred. |

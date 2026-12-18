@@ -74,6 +74,17 @@ class FactAbstentionKind(StrEnum):
     INVALID_PROVENANCE = "INVALID_PROVENANCE"
 
 
+class DefinitionSelectionMode(StrEnum):
+    ALL_ACTIVE = "ALL_ACTIVE"
+    PRIMARY_ONLY = "PRIMARY_ONLY"
+
+
+class PrimarySelectionStatus(StrEnum):
+    SELECTED = "SELECTED"
+    AMBIGUOUS_MULTIPLE_DEFINITIONS = "AMBIGUOUS_MULTIPLE_DEFINITIONS"
+    NO_ACTIVE_DEFINITIONS = "NO_ACTIVE_DEFINITIONS"
+
+
 class FinancialRetrievalRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -82,11 +93,14 @@ class FinancialRetrievalRequest(BaseModel):
     reporting_periods: list[str] | None = None
     metric_codes: list[str] | None = None
     calc_metric_codes: list[str] | None = None
+    formula_lineage_ids: list[str] | None = None
+    definition_selection_mode: DefinitionSelectionMode = DefinitionSelectionMode.ALL_ACTIVE
     accounting_standards: list[str] | None = None
     accounting_bases: list[str] | None = None
     include_abstained_metrics: bool = True
     include_fact_abstentions: bool = True
     include_confirming_facts: bool = True
+    include_archived_documents: bool = False
 
     @field_validator("company_id")
     @classmethod
@@ -321,7 +335,14 @@ class StructuredCalculatedMetric(BaseModel):
     reporting_basis: Literal["CONSOLIDATED", "STANDALONE"]
     accounting_basis: str
     calc_metric_code: str
+    formula_lineage_id: str | None = None
     formula_version: str
+    calc_revision: int = 1
+    lifecycle_status: Literal["ACTIVE", "SUPERSEDED", "RETIRED"] = "ACTIVE"
+    selection_tier: str | None = None
+    coexistence_group: str | None = None
+    is_primary_definition: bool = False
+    primary_selection_status: PrimarySelectionStatus | None = None
     formula_expression: str
     metric_definition_note: str
     reporting_period: str
@@ -354,6 +375,20 @@ class FinancialEvidenceGap(BaseModel):
     explanation: str
 
 
+class PrimarySelectionAbstention(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reporting_basis: Literal["CONSOLIDATED", "STANDALONE"]
+    accounting_basis: str
+    calc_metric_code: str
+    reporting_period: str
+    comparison_period: str | None = None
+    primary_selection_status: PrimarySelectionStatus
+    candidate_calc_ids: list[str] = Field(default_factory=list)
+    candidate_lineage_ids: list[str] = Field(default_factory=list)
+    reason: str
+
+
 class FinancialRetrievalAudit(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -366,6 +401,7 @@ class FinancialRetrievalAudit(BaseModel):
     computed_metrics_returned: int
     abstained_metrics_returned: int
     unclassified_formula_metrics_count: int
+    stale_deprecated_metrics_count: int = 0
     persisted_input_links_scanned: int = 0
     input_provenance_links_hydrated: int
     unresolved_input_links_count: int = 0
@@ -382,6 +418,7 @@ class FinancialRetrievalResponse(BaseModel):
     reported_facts: list[StructuredFinancialFact] = Field(default_factory=list)
     computed_metrics: list[StructuredCalculatedMetric] = Field(default_factory=list)
     abstained_metrics: list[StructuredCalculatedMetric] = Field(default_factory=list)
+    primary_selection_abstentions: list[PrimarySelectionAbstention] = Field(default_factory=list)
     fact_abstentions: list[FinancialFactAbstention] = Field(default_factory=list)
     definition_and_scope_notices: list[str] = Field(default_factory=list)
     evidence_gaps: list[FinancialEvidenceGap] = Field(default_factory=list)

@@ -213,6 +213,7 @@ class RetrievalSearchRequest(BaseModel):
     include_suppression_diagnostics: bool = False
     deduplicate_exact_quotes: bool = True
     context_window: int = Field(default=1, ge=0, le=2)
+    include_archived_documents: bool = False
     limit: int = Field(default=10, ge=1, le=50)
     offset: int = Field(default=0, ge=0)
 
