@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sqlite3
+import uuid
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -36,9 +37,13 @@ def run_financial_engine_for_company(
 
     stamp = computed_at or datetime.now(timezone.utc).isoformat()
     started_tx = False
+    savepoint_name: str | None = None
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE;")
         started_tx = True
+    else:
+        savepoint_name = f"sp_bl04_eng_{uuid.uuid4().hex[:12]}"
+        conn.execute(f"SAVEPOINT {savepoint_name};")
 
     try:
         for spec in metrics:
@@ -69,9 +74,20 @@ def run_financial_engine_for_company(
 
         if started_tx:
             conn.execute("COMMIT;")
-    except Exception:
-        if started_tx and conn.in_transaction:
-            conn.execute("ROLLBACK;")
+        else:
+            conn.execute(f"RELEASE SAVEPOINT {savepoint_name};")
+    except BaseException as exc:
+        try:
+            if started_tx:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+            elif savepoint_name is not None:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint_name};")
+                conn.execute(f"RELEASE SAVEPOINT {savepoint_name};")
+        except Exception as cleanup_exc:
+            exc.add_note(
+                f"Cleanup warning: failed to roll back BL-04 engine persistence: {cleanup_exc!r}"
+            )
         raise
 
     counts = Counter(m.computation_status.value for m in metrics)

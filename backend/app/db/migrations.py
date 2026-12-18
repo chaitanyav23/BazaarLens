@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Bazaar Lens. All Rights Reserved.
-"""Deterministic SQLite schema migrations tracked via PRAGMA user_version (BL-02.1 & BL-04 v3).
+"""Deterministic SQLite schema migrations tracked via PRAGMA user_version (BL-02.1, BL-04 v3 & BL-05 v4).
 
 Because SQLite ALTER TABLE cannot add composite UNIQUE/FOREIGN KEY constraints or
 modify CHECK constraints in place, schema upgrades use SQLite's transactional
@@ -15,7 +15,8 @@ import sqlite3
 from app.core.section_classification import extract_legacy_bl02_section_role
 
 BL02_1_SCHEMA_VERSION = 2
-CURRENT_SCHEMA_VERSION = 3
+BL04_V3_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 
 _IFRS_NOTE_RE = re.compile(r"^IFRS_INR(?:\b|\s|;|$)", re.IGNORECASE)
 _INDAS_NOTE_RE = re.compile(r"^IND_AS(?:\b|\s|;|$)", re.IGNORECASE)
@@ -455,7 +456,7 @@ def migrate_bl02_1_to_bl04_v3(conn: sqlite3.Connection) -> bool:
         )
 
     current_ver = get_schema_version(conn)
-    if current_ver >= CURRENT_SCHEMA_VERSION:
+    if current_ver >= BL04_V3_SCHEMA_VERSION:
         return False
 
     if not _table_exists(conn, "companies"):
@@ -475,7 +476,7 @@ def migrate_bl02_1_to_bl04_v3(conn: sqlite3.Connection) -> bool:
             raise SchemaMigrationError(
                 f"Existing database failed PRAGMA foreign_key_check: {fk_errors!r}"
             )
-        conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION};")
+        conn.execute(f"PRAGMA user_version = {BL04_V3_SCHEMA_VERSION};")
         return False
 
     # 2. Read-only pre-flight classification before altering connection state
@@ -715,6 +716,515 @@ def migrate_bl02_1_to_bl04_v3(conn: sqlite3.Connection) -> bool:
             details = [tuple(v) for v in fk_violations]
             raise SchemaMigrationError(
                 f"BL-02.1 -> BL-04 v3 migration aborted due to provenance FK violations: {details}"
+            )
+
+        conn.execute(f"PRAGMA user_version = {BL04_V3_SCHEMA_VERSION};")
+        conn.execute("COMMIT;")
+        return True
+    except BaseException as exc:
+        migration_exc = exc
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+        except Exception as rb_exc:
+            exc.add_note(f"Cleanup warning: rollback failed: {rb_exc!r}")
+        raise
+    finally:
+        _restore_foreign_keys(conn, original_fk, migration_exc)
+
+
+_V4_RESEARCH_RUNS_COLUMNS = frozenset(
+    {
+        "run_id",
+        "company_id",
+        "reporting_basis",
+        "focus_period",
+        "query_text",
+        "execution_mode",
+        "prompt_version",
+        "selected_doc_ids_json",
+        "llm_provider",
+        "llm_model_id",
+        "run_status",
+        "input_tokens",
+        "output_tokens",
+        "latency_ms",
+        "error_summary",
+        "created_at",
+    }
+)
+
+_V4_GENERATED_CLAIMS_COLUMNS = frozenset(
+    {
+        "claim_id",
+        "run_id",
+        "company_id",
+        "brief_section",
+        "display_order",
+        "epistemic_class",
+        "fact_attribution_kind",
+        "narrative_verdict",
+        "verdict_provenance",
+        "claim_text",
+        "deterministic_check_status",
+        "semantic_review_status",
+        "referenced_numbers_json",
+        "evidence_gap_type",
+        "verification_notes",
+    }
+)
+
+_V4_CLAIM_EVIDENCE_LINKS_COLUMNS = frozenset(
+    {
+        "link_id",
+        "claim_id",
+        "company_id",
+        "support_role",
+        "basis_match_status",
+        "span_id",
+        "fact_id",
+        "calc_id",
+    }
+)
+
+_V4_PARENT_UNIQUE_INDEXES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "idx_spans_id_company": ("evidence_spans", ("span_id", "company_id")),
+    "idx_facts_id_company": ("financial_facts", ("fact_id", "company_id")),
+    "idx_calcs_id_company": ("calculated_metrics", ("calc_id", "company_id")),
+}
+
+_V4_RESEARCH_INDEXES = (
+    "idx_research_runs_company_created",
+    "idx_generated_claims_run_order",
+    "idx_claim_links_claim",
+)
+
+_V4_ONLY_RESEARCH_INDEXES = (
+    "idx_research_runs_company_created",
+    "idx_generated_claims_run_order",
+)
+
+
+def _index_exists(conn: sqlite3.Connection, index_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+        (index_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _table_sql_normalized(conn: sqlite3.Connection, table_name: str) -> str:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table_name,),
+    ).fetchone()
+    if row is None or row[0] is None:
+        return ""
+    return " ".join(str(row[0]).split()).upper()
+
+
+def _foreign_key_signatures(
+    conn: sqlite3.Connection, table_name: str
+) -> set[tuple[str, tuple[str, ...], tuple[str, ...]]]:
+    rows = conn.execute(f"PRAGMA foreign_key_list({table_name});").fetchall()
+    grouped: dict[int, list[sqlite3.Row]] = {}
+    for row in rows:
+        grouped.setdefault(int(row["id"]), []).append(row)
+    signatures: set[tuple[str, tuple[str, ...], tuple[str, ...]]] = set()
+    for fk_rows in grouped.values():
+        fk_rows.sort(key=lambda r: int(r["seq"]))
+        target_table = str(fk_rows[0]["table"])
+        from_cols = tuple(str(r["from"]) for r in fk_rows)
+        to_cols = tuple(str(r["to"]) for r in fk_rows)
+        signatures.add((target_table, from_cols, to_cols))
+    return signatures
+
+
+def _has_any_v4_schema_markers(conn: sqlite3.Connection) -> bool:
+    """Detect whether any v4-only column or parent unique index already exists."""
+    rr_cols = _column_names(conn, "research_runs") if _table_exists(conn, "research_runs") else set()
+    gc_cols = _column_names(conn, "generated_claims") if _table_exists(conn, "generated_claims") else set()
+    cel_cols = (
+        _column_names(conn, "claim_evidence_links")
+        if _table_exists(conn, "claim_evidence_links")
+        else set()
+    )
+
+    if rr_cols & {
+        "query_text",
+        "execution_mode",
+        "prompt_version",
+        "input_tokens",
+        "output_tokens",
+        "latency_ms",
+        "error_summary",
+    }:
+        return True
+    if gc_cols & {
+        "company_id",
+        "fact_attribution_kind",
+        "verdict_provenance",
+        "deterministic_check_status",
+        "semantic_review_status",
+        "referenced_numbers_json",
+        "evidence_gap_type",
+    }:
+        return True
+    if cel_cols & {"company_id", "basis_match_status"}:
+        return True
+    for idx_name in _V4_PARENT_UNIQUE_INDEXES:
+        if _index_exists(conn, idx_name):
+            return True
+    for idx_name in _V4_ONLY_RESEARCH_INDEXES:
+        if _index_exists(conn, idx_name):
+            return True
+    return False
+
+
+def _validate_complete_v4_schema(conn: sqlite3.Connection) -> list[str]:
+    """Verify full v4 structural and constraint completeness before stamping user_version=4."""
+    issues: list[str] = []
+
+    required_tables = (
+        ("research_runs", _V4_RESEARCH_RUNS_COLUMNS),
+        ("generated_claims", _V4_GENERATED_CLAIMS_COLUMNS),
+        ("claim_evidence_links", _V4_CLAIM_EVIDENCE_LINKS_COLUMNS),
+    )
+    for tbl, expected_cols in required_tables:
+        if not _table_exists(conn, tbl):
+            issues.append(f"missing table {tbl}")
+            continue
+        actual_cols = _column_names(conn, tbl)
+        missing_cols = sorted(expected_cols - actual_cols)
+        if missing_cols:
+            issues.append(f"{tbl} missing columns {missing_cols}")
+        norm_sql = _table_sql_normalized(conn, tbl)
+        if "STRICT" not in norm_sql:
+            issues.append(f"{tbl} is not STRICT")
+
+    for idx_name, (tbl_name, expected_idx_cols) in _V4_PARENT_UNIQUE_INDEXES.items():
+        if not _index_exists(conn, idx_name):
+            issues.append(f"missing parent unique index {idx_name}")
+            continue
+        idx_rows = conn.execute(f"PRAGMA index_list({tbl_name});").fetchall()
+        matched_idx = next((r for r in idx_rows if str(r["name"]) == idx_name), None)
+        if matched_idx is None or int(matched_idx["unique"]) != 1:
+            issues.append(f"index {idx_name} on {tbl_name} is not UNIQUE")
+            continue
+        info_rows = sorted(
+            conn.execute(f"PRAGMA index_info({idx_name});").fetchall(),
+            key=lambda r: int(r["seqno"]),
+        )
+        actual_idx_cols = tuple(str(r["name"]) for r in info_rows)
+        if actual_idx_cols != expected_idx_cols:
+            issues.append(
+                f"index {idx_name} columns mismatch: expected {expected_idx_cols}, got {actual_idx_cols}"
+            )
+
+    for idx_name in _V4_RESEARCH_INDEXES:
+        if not _index_exists(conn, idx_name):
+            issues.append(f"missing research index {idx_name}")
+
+    rr_sql = _table_sql_normalized(conn, "research_runs")
+    if rr_sql and "UNIQUE (RUN_ID, COMPANY_ID)" not in rr_sql:
+        issues.append("research_runs missing UNIQUE (run_id, company_id)")
+
+    gc_sql = _table_sql_normalized(conn, "generated_claims")
+    if gc_sql:
+        if "(NARRATIVE_VERDICT IS NULL) = (VERDICT_PROVENANCE IS NULL)" not in gc_sql:
+            issues.append("generated_claims missing narrative_verdict/verdict_provenance pairing CHECK")
+        if (
+            "(EPISTEMIC_CLASS = 'VERIFIED_FACT' AND FACT_ATTRIBUTION_KIND IS NOT NULL)"
+            not in gc_sql
+            or "(EPISTEMIC_CLASS != 'VERIFIED_FACT' AND FACT_ATTRIBUTION_KIND IS NULL)"
+            not in gc_sql
+        ):
+            issues.append("generated_claims missing VERIFIED_FACT/fact_attribution_kind pairing CHECK")
+        if "DEFAULT 'NOT_REVIEWED'" not in gc_sql:
+            issues.append("generated_claims semantic_review_status missing DEFAULT 'NOT_REVIEWED'")
+        if ("research_runs", ("run_id", "company_id"), ("run_id", "company_id")) not in _foreign_key_signatures(
+            conn, "generated_claims"
+        ):
+            issues.append("generated_claims missing composite FK (run_id, company_id)")
+
+    cel_sql = _table_sql_normalized(conn, "claim_evidence_links")
+    if cel_sql:
+        if "DEFAULT 'MATCHES_RUN_BASIS'" in cel_sql:
+            issues.append("claim_evidence_links still carries disallowed DEFAULT 'MATCHES_RUN_BASIS'")
+        if "((SPAN_ID IS NOT NULL) + (FACT_ID IS NOT NULL) + (CALC_ID IS NOT NULL)) = 1" not in cel_sql:
+            issues.append("claim_evidence_links missing single-anchor XOR CHECK")
+        cel_fks = _foreign_key_signatures(conn, "claim_evidence_links")
+        for expected_fk in (
+            ("generated_claims", ("claim_id", "company_id"), ("claim_id", "company_id")),
+            ("evidence_spans", ("span_id", "company_id"), ("span_id", "company_id")),
+            ("financial_facts", ("fact_id", "company_id"), ("fact_id", "company_id")),
+            ("calculated_metrics", ("calc_id", "company_id"), ("calc_id", "company_id")),
+        ):
+            if expected_fk not in cel_fks:
+                issues.append(f"claim_evidence_links missing composite FK {expected_fk}")
+
+    return issues
+
+
+def migrate_bl04_v3_to_bl05_v4(conn: sqlite3.Connection) -> bool:
+    """Upgrade a BL-04 v3 database (or chained v1/v2 DB) in place to BL-05 v4 (user_version=4).
+
+    Enforces:
+    - Immediate rejection if conn.in_transaction is True (never commits caller work).
+    - Preservation of all existing companies, source_documents, evidence_spans, FTS5,
+      financial_facts, calculated_metrics, and calculated_metric_inputs rows.
+    - Composite company_id provenance FKs and single-anchor XOR checks on research tables.
+    - PRAGMA foreign_keys capture before transaction and restoration without masking errors.
+    """
+    # 1. Active caller transaction guard as the very first operation
+    if conn.in_transaction:
+        raise SchemaMigrationError(
+            "Cannot run BL-05 v4 migration while a caller transaction is active; "
+            "explicitly commit or roll back before retrying."
+        )
+
+    current_ver = get_schema_version(conn)
+    if current_ver >= CURRENT_SCHEMA_VERSION:
+        return False
+
+    if not _table_exists(conn, "companies"):
+        raise SchemaMigrationError(
+            "Cannot migrate empty database; call init_schema() to initialize fresh v4 schema."
+        )
+
+    # Chain v1/v2 -> v3 first when starting from an earlier schema version
+    if current_ver < BL04_V3_SCHEMA_VERSION:
+        migrate_bl02_1_to_bl04_v3(conn)
+        if conn.in_transaction:
+            raise SchemaMigrationError("Chained migration to v3 left transaction open.")
+
+    if _has_any_v4_schema_markers(conn):
+        issues = _validate_complete_v4_schema(conn)
+        if issues:
+            raise SchemaMigrationError(
+                "Partially upgraded or inconsistent BL-05 v4 schema detected; "
+                f"aborting without modifying database: {issues}"
+            )
+        fk_errors = conn.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_errors:
+            raise SchemaMigrationError(
+                f"Existing database failed PRAGMA foreign_key_check: {fk_errors!r}"
+            )
+        conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION};")
+        return False
+
+    # 2. Capture caller foreign_keys setting and disable outside any transaction
+    original_fk = int(conn.execute("PRAGMA foreign_keys;").fetchone()[0])
+    conn.execute("PRAGMA foreign_keys = OFF;")
+    migration_exc: BaseException | None = None
+    try:
+        # 3. Execute transactional upgrade
+        conn.execute("BEGIN IMMEDIATE;")
+
+        legacy_research_counts = {
+            tbl: int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+            for tbl in ("research_runs", "generated_claims", "claim_evidence_links")
+        }
+        if any(legacy_research_counts.values()):
+            raise SchemaMigrationError(
+                f"Cannot auto-migrate non-empty legacy v3 research tables: {legacy_research_counts}"
+            )
+
+        preserved_tables = (
+            "companies",
+            "source_documents",
+            "evidence_spans",
+            "financial_facts",
+            "calculated_metrics",
+            "calculated_metric_inputs",
+        )
+        pre_counts = {
+            tbl: int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+            for tbl in preserved_tables
+        }
+
+        # Add lightweight parent UNIQUE indexes (zero rebuild of data tables)
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_spans_id_company ON evidence_spans(span_id, company_id);"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_facts_id_company ON financial_facts(fact_id, company_id);"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_calcs_id_company ON calculated_metrics(calc_id, company_id);"
+        )
+
+        # Rebuild the 3 empty research tables into v4 contracts
+        conn.execute("DROP TABLE claim_evidence_links;")
+        conn.execute("DROP TABLE generated_claims;")
+        conn.execute("DROP TABLE research_runs;")
+
+        conn.execute(
+            """
+            CREATE TABLE research_runs (
+                run_id                  TEXT PRIMARY KEY,
+                company_id              TEXT NOT NULL REFERENCES companies(company_id) ON DELETE RESTRICT,
+                reporting_basis         TEXT NOT NULL CHECK (reporting_basis IN ('CONSOLIDATED', 'STANDALONE')),
+                focus_period            TEXT NOT NULL,
+                query_text              TEXT NOT NULL,
+                execution_mode          TEXT NOT NULL
+                                        CHECK (execution_mode IN (
+                                            'LLM_SYNTHESIS',
+                                            'DETERMINISTIC_ONLY',
+                                            'DETERMINISTIC_FALLBACK'
+                                        )),
+                prompt_version          TEXT NOT NULL,
+                selected_doc_ids_json   TEXT NOT NULL,
+                llm_provider            TEXT NOT NULL,
+                llm_model_id            TEXT NOT NULL,
+                run_status              TEXT NOT NULL
+                                        CHECK (run_status IN (
+                                            'COMPLETED_CHECKS_PASSED',
+                                            'COMPLETED_WITH_DOWNGRADES',
+                                            'COMPLETED_DETERMINISTIC_ONLY',
+                                            'COMPLETED_DETERMINISTIC_FALLBACK',
+                                            'FAILED'
+                                        )),
+                input_tokens            INTEGER,
+                output_tokens           INTEGER,
+                latency_ms              INTEGER,
+                error_summary           TEXT,
+                created_at              TEXT NOT NULL,
+                UNIQUE (run_id, company_id)
+            ) STRICT;
+            """
+        )
+        conn.execute(
+            "CREATE INDEX idx_research_runs_company_created ON research_runs(company_id, created_at DESC);"
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE generated_claims (
+                claim_id                    TEXT PRIMARY KEY,
+                run_id                      TEXT NOT NULL REFERENCES research_runs(run_id) ON DELETE RESTRICT,
+                company_id                  TEXT NOT NULL REFERENCES companies(company_id) ON DELETE RESTRICT,
+                brief_section               TEXT NOT NULL
+                                            CHECK (brief_section IN (
+                                                'FINANCIAL_SNAPSHOT',
+                                                'NARRATIVE_VS_NUMBERS',
+                                                'DEFINITION_AND_SCOPE_NOTES',
+                                                'UNRESOLVED_UNCERTAINTIES'
+                                            )),
+                display_order               INTEGER NOT NULL,
+                epistemic_class             TEXT NOT NULL
+                                            CHECK (epistemic_class IN (
+                                                'VERIFIED_FACT',
+                                                'CALCULATED_METRIC',
+                                                'MODEL_INTERPRETATION',
+                                                'UNRESOLVED_UNCERTAINTY'
+                                            )),
+                fact_attribution_kind       TEXT
+                                            CHECK (fact_attribution_kind IS NULL OR fact_attribution_kind IN (
+                                                'STATUTORY_FINANCIAL_FACT',
+                                                'SOURCE_ATTRIBUTED_MANAGEMENT_STATEMENT'
+                                            )),
+                narrative_verdict           TEXT
+                                            CHECK (narrative_verdict IS NULL OR narrative_verdict IN (
+                                                'SUPPORTED',
+                                                'PARTIALLY_SUPPORTED',
+                                                'CONTRADICTED',
+                                                'INSUFFICIENT_EVIDENCE'
+                                            )),
+                verdict_provenance          TEXT
+                                            CHECK (verdict_provenance IS NULL OR verdict_provenance IN (
+                                                'MODEL_ASSESSED',
+                                                'DETERMINISTIC_SYSTEM',
+                                                'HUMAN_REVIEWED'
+                                            )),
+                claim_text                  TEXT NOT NULL,
+                deterministic_check_status  TEXT NOT NULL
+                                            CHECK (deterministic_check_status IN (
+                                                'DETERMINISTIC_CHECKS_PASSED',
+                                                'DETERMINISTIC_CHECKS_FAILED',
+                                                'REJECTED_POLICY_VIOLATION'
+                                            )),
+                semantic_review_status      TEXT NOT NULL DEFAULT 'NOT_REVIEWED'
+                                            CHECK (semantic_review_status IN (
+                                                'NOT_REVIEWED',
+                                                'SEMANTICALLY_REVIEWED'
+                                            )),
+                referenced_numbers_json     TEXT,
+                evidence_gap_type           TEXT
+                                            CHECK (evidence_gap_type IS NULL OR evidence_gap_type IN (
+                                                'NO_EVIDENCE_FOUND_IN_CURRENT_CORPUS',
+                                                'EVIDENCE_NOT_EXTRACTED_IN_V01_SCOPE',
+                                                'DOCUMENT_QUARANTINED_SCANNED',
+                                                'METRIC_NOT_REPORTED_IN_INSPECTED_DOCUMENTS',
+                                                'ABSENT_FROM_STRUCTURED_FINANCIAL_RECORDS'
+                                            )),
+                verification_notes          TEXT,
+                CHECK ((narrative_verdict IS NULL) = (verdict_provenance IS NULL)),
+                CHECK (
+                    (epistemic_class = 'VERIFIED_FACT' AND fact_attribution_kind IS NOT NULL)
+                    OR (epistemic_class != 'VERIFIED_FACT' AND fact_attribution_kind IS NULL)
+                ),
+                UNIQUE (claim_id, company_id),
+                FOREIGN KEY (run_id, company_id)
+                    REFERENCES research_runs(run_id, company_id) ON DELETE RESTRICT
+            ) STRICT;
+            """
+        )
+        conn.execute(
+            "CREATE INDEX idx_generated_claims_run_order ON generated_claims(run_id, brief_section, display_order);"
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE claim_evidence_links (
+                link_id                 TEXT PRIMARY KEY,
+                claim_id                TEXT NOT NULL REFERENCES generated_claims(claim_id) ON DELETE RESTRICT,
+                company_id              TEXT NOT NULL REFERENCES companies(company_id) ON DELETE RESTRICT,
+                support_role            TEXT NOT NULL
+                                        CHECK (support_role IN (
+                                            'MANAGEMENT_NARRATIVE',
+                                            'REPORTED_FACT',
+                                            'SUPPORTING_CALCULATION',
+                                            'FOOTNOTE_CONTEXT'
+                                        )),
+                basis_match_status      TEXT NOT NULL
+                                        CHECK (basis_match_status IN (
+                                            'MATCHES_RUN_BASIS',
+                                            'CROSS_SCOPE_CONTEXT_ONLY'
+                                        )),
+                span_id                 TEXT REFERENCES evidence_spans(span_id) ON DELETE RESTRICT,
+                fact_id                 TEXT REFERENCES financial_facts(fact_id) ON DELETE RESTRICT,
+                calc_id                 TEXT REFERENCES calculated_metrics(calc_id) ON DELETE RESTRICT,
+                CHECK (((span_id IS NOT NULL) + (fact_id IS NOT NULL) + (calc_id IS NOT NULL)) = 1),
+                FOREIGN KEY (claim_id, company_id)
+                    REFERENCES generated_claims(claim_id, company_id) ON DELETE RESTRICT,
+                FOREIGN KEY (span_id, company_id)
+                    REFERENCES evidence_spans(span_id, company_id) ON DELETE RESTRICT,
+                FOREIGN KEY (fact_id, company_id)
+                    REFERENCES financial_facts(fact_id, company_id) ON DELETE RESTRICT,
+                FOREIGN KEY (calc_id, company_id)
+                    REFERENCES calculated_metrics(calc_id, company_id) ON DELETE RESTRICT
+            ) STRICT;
+            """
+        )
+        conn.execute(
+            "CREATE INDEX idx_claim_links_claim ON claim_evidence_links(claim_id);"
+        )
+
+        post_counts = {
+            tbl: int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+            for tbl in preserved_tables
+        }
+        if post_counts != pre_counts:
+            raise SchemaMigrationError(
+                f"v3 -> v4 migration aborted due to row count mismatch: pre={pre_counts}, post={post_counts}"
+            )
+
+        fk_violations = conn.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_violations:
+            details = [tuple(v) for v in fk_violations]
+            raise SchemaMigrationError(
+                f"BL-04 v3 -> BL-05 v4 migration aborted due to provenance FK violations: {details}"
             )
 
         conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION};")

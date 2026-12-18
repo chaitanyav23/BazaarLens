@@ -453,23 +453,38 @@ def test_on_delete_restrict_prevents_provenance_destruction(
     db_conn.execute(
         """
         INSERT INTO research_runs (
-            run_id, company_id, reporting_basis, focus_period,
-            selected_doc_ids_json, llm_provider, llm_model_id, run_status, created_at
-        ) VALUES ('run_1', 'comp_infy', 'CONSOLIDATED', 'FY2027-Q2', '["doc_infy_q2_fy27"]', 'UNSET', 'UNSET', 'COMPLETED_VERIFIED', '2026-12-17T15:35:00Z')
+            run_id, company_id, reporting_basis, focus_period, query_text,
+            execution_mode, prompt_version, selected_doc_ids_json, llm_provider,
+            llm_model_id, run_status, created_at
+        ) VALUES (
+            'run_1', 'comp_infy', 'CONSOLIDATED', 'FY2027-Q2', 'Revenue snapshot',
+            'DETERMINISTIC_ONLY', 'bl05_det_v1', '["doc_infy_q2_fy27"]', 'UNSET',
+            'UNSET', 'COMPLETED_DETERMINISTIC_ONLY', '2026-12-17T15:35:00Z'
+        )
         """
     )
     db_conn.execute(
         """
         INSERT INTO generated_claims (
-            claim_id, run_id, brief_section, display_order,
-            epistemic_class, narrative_verdict, claim_text, verification_status
-        ) VALUES ('claim_1', 'run_1', 'FINANCIAL_SNAPSHOT', 1, 'VERIFIED_FACT', NULL, 'Consolidated revenue was ₹49,244 Cr.', 'VERIFIED')
+            claim_id, run_id, company_id, brief_section, display_order,
+            epistemic_class, fact_attribution_kind, narrative_verdict,
+            verdict_provenance, claim_text, deterministic_check_status
+        ) VALUES (
+            'claim_1', 'run_1', 'comp_infy', 'FINANCIAL_SNAPSHOT', 1,
+            'VERIFIED_FACT', 'STATUTORY_FINANCIAL_FACT', NULL,
+            NULL, 'Consolidated revenue was ₹49,244 Cr.', 'DETERMINISTIC_CHECKS_PASSED'
+        )
         """
     )
     with pytest.raises(sqlite3.IntegrityError):
         db_conn.execute(
             """
-            INSERT INTO claim_evidence_links (link_id, claim_id, support_role, span_id, fact_id, calc_id)
-            VALUES ('lnk_empty', 'claim_1', 'REPORTED_FACT', NULL, NULL, NULL)
+            INSERT INTO claim_evidence_links (
+                link_id, claim_id, company_id, support_role, basis_match_status,
+                span_id, fact_id, calc_id
+            ) VALUES (
+                'lnk_empty', 'claim_1', 'comp_infy', 'REPORTED_FACT', 'MATCHES_RUN_BASIS',
+                NULL, NULL, NULL
+            )
             """
         )

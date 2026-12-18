@@ -1,5 +1,5 @@
 -- Copyright (c) 2026 Bazaar Lens. All Rights Reserved.
--- Bazaar Lens v0.1 Minimal SQLite Schema (BL-04 / v3: WAL + STRICT + FTS5 + Composite Provenance FKs + Engine Identity)
+-- Bazaar Lens v0.1 Minimal SQLite Schema (BL-05 / v4: WAL + STRICT + FTS5 + Composite Provenance FKs + Research Verification Contracts)
 -- Physical table count: 9 physical STRICT relational tables + 1 FTS5 virtual table.
 -- Reference: docs/data/evidence-model.md
 
@@ -87,6 +87,9 @@ CREATE INDEX IF NOT EXISTS idx_spans_doc_page
 CREATE INDEX IF NOT EXISTS idx_spans_company_role
     ON evidence_spans(company_id, section_role);
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_spans_id_company
+    ON evidence_spans(span_id, company_id);
+
 -- External-Content FTS5 Virtual Table Directly Over evidence_spans
 CREATE VIRTUAL TABLE IF NOT EXISTS evidence_spans_fts USING fts5(
     section_heading,
@@ -169,6 +172,9 @@ CREATE INDEX IF NOT EXISTS idx_facts_series
 CREATE INDEX IF NOT EXISTS idx_facts_series_std
     ON financial_facts(company_id, reporting_basis, accounting_standard, metric_code, reporting_period);
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_facts_id_company
+    ON financial_facts(fact_id, company_id);
+
 -- 5. Deterministic Calculated Metrics
 CREATE TABLE IF NOT EXISTS calculated_metrics (
     calc_id                 TEXT PRIMARY KEY,
@@ -220,6 +226,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_calc_metrics_identity
         COALESCE(comparison_period, '')
     );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_calcs_id_company
+    ON calculated_metrics(calc_id, company_id);
+
 -- 6. Transitive Provenance Links for Calculated Metrics
 CREATE TABLE IF NOT EXISTS calculated_metric_inputs (
     calc_id                 TEXT NOT NULL REFERENCES calculated_metrics(calc_id) ON DELETE RESTRICT,
@@ -240,50 +249,114 @@ CREATE TABLE IF NOT EXISTS research_runs (
     company_id              TEXT NOT NULL REFERENCES companies(company_id) ON DELETE RESTRICT,
     reporting_basis         TEXT NOT NULL CHECK (reporting_basis IN ('CONSOLIDATED', 'STANDALONE')),
     focus_period            TEXT NOT NULL,
+    query_text              TEXT NOT NULL,
+    execution_mode          TEXT NOT NULL
+                            CHECK (execution_mode IN (
+                                'LLM_SYNTHESIS',
+                                'DETERMINISTIC_ONLY',
+                                'DETERMINISTIC_FALLBACK'
+                            )),
+    prompt_version          TEXT NOT NULL,
     selected_doc_ids_json   TEXT NOT NULL,
     llm_provider            TEXT NOT NULL,
     llm_model_id            TEXT NOT NULL,
     run_status              TEXT NOT NULL
-                            CHECK (run_status IN ('COMPLETED_VERIFIED', 'COMPLETED_WITH_DOWNGRADES', 'FAILED')),
-    created_at              TEXT NOT NULL
+                            CHECK (run_status IN (
+                                'COMPLETED_CHECKS_PASSED',
+                                'COMPLETED_WITH_DOWNGRADES',
+                                'COMPLETED_DETERMINISTIC_ONLY',
+                                'COMPLETED_DETERMINISTIC_FALLBACK',
+                                'FAILED'
+                            )),
+    input_tokens            INTEGER,
+    output_tokens           INTEGER,
+    latency_ms              INTEGER,
+    error_summary           TEXT,
+    created_at              TEXT NOT NULL,
+    UNIQUE (run_id, company_id)
 ) STRICT;
 
--- 8. Generated Claims
+CREATE INDEX IF NOT EXISTS idx_research_runs_company_created
+    ON research_runs(company_id, created_at DESC);
+
+-- 8. Generated Claims (Separates Mechanical Check Status from Independent Semantic Review)
 CREATE TABLE IF NOT EXISTS generated_claims (
-    claim_id                TEXT PRIMARY KEY,
-    run_id                  TEXT NOT NULL REFERENCES research_runs(run_id) ON DELETE RESTRICT,
-    brief_section           TEXT NOT NULL
-                            CHECK (brief_section IN (
-                                'FINANCIAL_SNAPSHOT',
-                                'NARRATIVE_VS_NUMBERS',
-                                'DEFINITION_AND_SCOPE_NOTES',
-                                'UNRESOLVED_UNCERTAINTIES'
-                            )),
-    display_order           INTEGER NOT NULL,
-    epistemic_class         TEXT NOT NULL
-                            CHECK (epistemic_class IN (
-                                'VERIFIED_FACT',
-                                'CALCULATED_METRIC',
-                                'MODEL_INTERPRETATION',
-                                'UNRESOLVED_UNCERTAINTY'
-                            )),
-    narrative_verdict       TEXT
-                            CHECK (narrative_verdict IS NULL OR narrative_verdict IN (
-                                'SUPPORTED',
-                                'PARTIALLY_SUPPORTED',
-                                'CONTRADICTED',
-                                'INSUFFICIENT_EVIDENCE'
-                            )),
-    claim_text              TEXT NOT NULL,
-    verification_status     TEXT NOT NULL
-                            CHECK (verification_status IN ('VERIFIED', 'DOWNGRADED_TO_UNCERTAINTY')),
-    verification_notes      TEXT
+    claim_id                    TEXT PRIMARY KEY,
+    run_id                      TEXT NOT NULL REFERENCES research_runs(run_id) ON DELETE RESTRICT,
+    company_id                  TEXT NOT NULL REFERENCES companies(company_id) ON DELETE RESTRICT,
+    brief_section               TEXT NOT NULL
+                                CHECK (brief_section IN (
+                                    'FINANCIAL_SNAPSHOT',
+                                    'NARRATIVE_VS_NUMBERS',
+                                    'DEFINITION_AND_SCOPE_NOTES',
+                                    'UNRESOLVED_UNCERTAINTIES'
+                                )),
+    display_order               INTEGER NOT NULL,
+    epistemic_class             TEXT NOT NULL
+                                CHECK (epistemic_class IN (
+                                    'VERIFIED_FACT',
+                                    'CALCULATED_METRIC',
+                                    'MODEL_INTERPRETATION',
+                                    'UNRESOLVED_UNCERTAINTY'
+                                )),
+    fact_attribution_kind       TEXT
+                                CHECK (fact_attribution_kind IS NULL OR fact_attribution_kind IN (
+                                    'STATUTORY_FINANCIAL_FACT',
+                                    'SOURCE_ATTRIBUTED_MANAGEMENT_STATEMENT'
+                                )),
+    narrative_verdict           TEXT
+                                CHECK (narrative_verdict IS NULL OR narrative_verdict IN (
+                                    'SUPPORTED',
+                                    'PARTIALLY_SUPPORTED',
+                                    'CONTRADICTED',
+                                    'INSUFFICIENT_EVIDENCE'
+                                )),
+    verdict_provenance          TEXT
+                                CHECK (verdict_provenance IS NULL OR verdict_provenance IN (
+                                    'MODEL_ASSESSED',
+                                    'DETERMINISTIC_SYSTEM',
+                                    'HUMAN_REVIEWED'
+                                )),
+    claim_text                  TEXT NOT NULL,
+    deterministic_check_status  TEXT NOT NULL
+                                CHECK (deterministic_check_status IN (
+                                    'DETERMINISTIC_CHECKS_PASSED',
+                                    'DETERMINISTIC_CHECKS_FAILED',
+                                    'REJECTED_POLICY_VIOLATION'
+                                )),
+    semantic_review_status      TEXT NOT NULL DEFAULT 'NOT_REVIEWED'
+                                CHECK (semantic_review_status IN (
+                                    'NOT_REVIEWED',
+                                    'SEMANTICALLY_REVIEWED'
+                                )),
+    referenced_numbers_json     TEXT,
+    evidence_gap_type           TEXT
+                                CHECK (evidence_gap_type IS NULL OR evidence_gap_type IN (
+                                    'NO_EVIDENCE_FOUND_IN_CURRENT_CORPUS',
+                                    'EVIDENCE_NOT_EXTRACTED_IN_V01_SCOPE',
+                                    'DOCUMENT_QUARANTINED_SCANNED',
+                                    'METRIC_NOT_REPORTED_IN_INSPECTED_DOCUMENTS',
+                                    'ABSENT_FROM_STRUCTURED_FINANCIAL_RECORDS'
+                                )),
+    verification_notes          TEXT,
+    CHECK ((narrative_verdict IS NULL) = (verdict_provenance IS NULL)),
+    CHECK (
+        (epistemic_class = 'VERIFIED_FACT' AND fact_attribution_kind IS NOT NULL)
+        OR (epistemic_class != 'VERIFIED_FACT' AND fact_attribution_kind IS NULL)
+    ),
+    UNIQUE (claim_id, company_id),
+    FOREIGN KEY (run_id, company_id)
+        REFERENCES research_runs(run_id, company_id) ON DELETE RESTRICT
 ) STRICT;
 
--- 9. Claim Evidence Links
+CREATE INDEX IF NOT EXISTS idx_generated_claims_run_order
+    ON generated_claims(run_id, brief_section, display_order);
+
+-- 9. Claim Evidence Links (Single-Anchor XOR + Composite Company Provenance FKs)
 CREATE TABLE IF NOT EXISTS claim_evidence_links (
     link_id                 TEXT PRIMARY KEY,
     claim_id                TEXT NOT NULL REFERENCES generated_claims(claim_id) ON DELETE RESTRICT,
+    company_id              TEXT NOT NULL REFERENCES companies(company_id) ON DELETE RESTRICT,
     support_role            TEXT NOT NULL
                             CHECK (support_role IN (
                                 'MANAGEMENT_NARRATIVE',
@@ -291,10 +364,23 @@ CREATE TABLE IF NOT EXISTS claim_evidence_links (
                                 'SUPPORTING_CALCULATION',
                                 'FOOTNOTE_CONTEXT'
                             )),
+    basis_match_status      TEXT NOT NULL
+                            CHECK (basis_match_status IN (
+                                'MATCHES_RUN_BASIS',
+                                'CROSS_SCOPE_CONTEXT_ONLY'
+                            )),
     span_id                 TEXT REFERENCES evidence_spans(span_id) ON DELETE RESTRICT,
     fact_id                 TEXT REFERENCES financial_facts(fact_id) ON DELETE RESTRICT,
     calc_id                 TEXT REFERENCES calculated_metrics(calc_id) ON DELETE RESTRICT,
-    CHECK (span_id IS NOT NULL OR fact_id IS NOT NULL OR calc_id IS NOT NULL)
+    CHECK (((span_id IS NOT NULL) + (fact_id IS NOT NULL) + (calc_id IS NOT NULL)) = 1),
+    FOREIGN KEY (claim_id, company_id)
+        REFERENCES generated_claims(claim_id, company_id) ON DELETE RESTRICT,
+    FOREIGN KEY (span_id, company_id)
+        REFERENCES evidence_spans(span_id, company_id) ON DELETE RESTRICT,
+    FOREIGN KEY (fact_id, company_id)
+        REFERENCES financial_facts(fact_id, company_id) ON DELETE RESTRICT,
+    FOREIGN KEY (calc_id, company_id)
+        REFERENCES calculated_metrics(calc_id, company_id) ON DELETE RESTRICT
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_claim_links_claim

@@ -15,6 +15,7 @@ from app.engine.models import (
     SeriesResolution,
 )
 from app.engine.selector import period_sort_key, qoq_base_period, yoy_base_period
+from app.ingestion.manifest import INFOSYS_COMPANY_ID
 
 CRORE_DIVISOR = Decimal("10000000")
 HUNDRED = Decimal("100")
@@ -139,6 +140,7 @@ def _get_res(
 
 def _resolve_indas_op_proxy(
     resolved: dict[tuple[str, str, str, str], SeriesResolution],
+    company_id: str,
     basis: str,
     period: str,
     role_prefix: str,
@@ -163,7 +165,7 @@ def _resolve_indas_op_proxy(
     op_cr = pbt_cr + fin_cr - oth_cr
 
     caveats: tuple[str, ...] = ()
-    if basis == "STANDALONE" and period == "FY2026-FY":
+    if company_id == INFOSYS_COMPANY_ID and basis == "STANDALONE" and period == "FY2026-FY":
         caveats = (_FY26_STANDALONE_PROXY_CAVEAT,)
 
     return (
@@ -192,6 +194,7 @@ def _resolve_indas_op_proxy(
 
 def _resolve_operating_profit_operand(
     resolved: dict[tuple[str, str, str, str], SeriesResolution],
+    company_id: str,
     basis: str,
     period: str,
     role_prefix: str,
@@ -200,7 +203,11 @@ def _resolve_operating_profit_operand(
     rep_res = _get_res(resolved, basis, "IFRS_INR", "OPERATING_PROFIT_REPORTED", period)
     if rep_res.status == "RESOLVED" and rep_res.canonical is not None:
         val_cr = _crores_from_candidate(rep_res.canonical)
-        caveats = (_FY26_CONSOLIDATED_IFRS_NOTE,) if period == "FY2026-FY" else ()
+        caveats = (
+            (_FY26_CONSOLIDATED_IFRS_NOTE,)
+            if (company_id == INFOSYS_COMPANY_ID and basis == "CONSOLIDATED" and period == "FY2026-FY")
+            else ()
+        )
         return (
             _ResolvedOperand(
                 value_crores=val_cr,
@@ -221,7 +228,7 @@ def _resolve_operating_profit_operand(
         )
         return None, st, reason, inp
 
-    return _resolve_indas_op_proxy(resolved, basis, period, role_prefix)
+    return _resolve_indas_op_proxy(resolved, company_id, basis, period, role_prefix)
 
 
 def _resolve_direct_fact_operand(
@@ -416,13 +423,13 @@ def _evaluate_margin_bps_metric(
     resolved: dict[tuple[str, str, str, str], SeriesResolution],
 ) -> ComputedMetricSpec:
     cur_op, cur_op_st, cur_op_msg, cur_op_inp = _resolve_operating_profit_operand(
-        resolved, basis, period, "CURRENT"
+        resolved, company_id, basis, period, "CURRENT"
     )
     cur_rev, cur_rev_st, cur_rev_msg, cur_rev_inp = _resolve_direct_fact_operand(
         resolved, basis, "IND_AS", "REVENUE", period, "CURRENT"
     )
     prev_op, prev_op_st, prev_op_msg, prev_op_inp = _resolve_operating_profit_operand(
-        resolved, basis, base_period, "PRIOR"
+        resolved, company_id, basis, base_period, "PRIOR"
     )
     prev_rev, prev_rev_st, prev_rev_msg, prev_rev_inp = _resolve_direct_fact_operand(
         resolved, basis, "IND_AS", "REVENUE", base_period, "PRIOR"
@@ -571,7 +578,7 @@ def compute_company_metrics(
 
             for period in sorted_periods:
                 op_op, op_st, op_msg, op_inp = _resolve_operating_profit_operand(
-                    resolved, basis, period, "CURRENT"
+                    resolved, company_id, basis, period, "CURRENT"
                 )
                 rev_op, rev_st, rev_msg, rev_inp = _resolve_direct_fact_operand(
                     resolved, basis, "IND_AS", "REVENUE", period, "CURRENT"
@@ -638,11 +645,16 @@ def compute_company_metrics(
                     if is_cross
                     else "ebitda_from_indas_op_proxy_plus_da_v1"
                 )
+                ebitda_prefix = (
+                    "Internally derived EBITDA proxy (NOT an Infosys-reported figure; Infosys does not disclose EBITDA)."
+                    if company_id == INFOSYS_COMPANY_ID
+                    else "Internally derived EBITDA proxy (NOT a company-reported figure; derived from component lines)."
+                )
                 ebitda_note = (
-                    "Internally derived EBITDA proxy (NOT an Infosys-reported figure; Infosys does not disclose EBITDA). "
+                    f"{ebitda_prefix} "
                     "Combines IFRS_INR OPERATING_PROFIT_REPORTED (post-D&A) + IND_AS DEPRECIATION_AMORTISATION."
                     if is_cross
-                    else "Internally derived EBITDA proxy (NOT an Infosys-reported figure; Infosys does not disclose EBITDA). "
+                    else f"{ebitda_prefix} "
                     "Combines IND_AS pre-exceptional operating-profit proxy + IND_AS DEPRECIATION_AMORTISATION."
                 )
                 if op_op is not None and da_op is not None:
@@ -696,11 +708,12 @@ def compute_company_metrics(
                 # 3. OPERATING_MARGIN_PCT
                 margin_basis = AccountingBasis.CROSS_STANDARD if is_cross else AccountingBasis.IND_AS
                 margin_ver = "op_margin_ifrs_op_rep_over_rev_v1" if is_cross else "op_margin_indas_proxy_over_rev_v1"
+                margin_owner_label = "Infosys's" if company_id == INFOSYS_COMPANY_ID else "the company's"
                 margin_note = (
                     "Operating margin (%) computed as IFRS_INR OPERATING_PROFIT_REPORTED / IND_AS REVENUE * 100."
                     if is_cross
                     else "Internally derived Ind AS pre-exceptional operating-margin proxy (%) "
-                    "(NOT interchangeable with Infosys's published Standalone Operating Margin)."
+                    f"(NOT interchangeable with {margin_owner_label} published Standalone Operating Margin)."
                 )
                 if op_op is not None and rev_op is not None:
                     if rev_op.value_crores <= Decimal("0"):
@@ -807,7 +820,7 @@ def compute_company_metrics(
 
                     # Operating Profit YoY / QoQ
                     op_prev, op_prev_st, op_prev_msg, op_prev_inp = _resolve_operating_profit_operand(
-                        resolved, basis, base_period, "PRIOR"
+                        resolved, company_id, basis, base_period, "PRIOR"
                     )
                     op_acc_basis = AccountingBasis.IFRS_INR if is_cross else AccountingBasis.IND_AS
                     op_growth_ver = "op_growth_pct_ifrs_rep_v1" if is_cross else "op_growth_pct_indas_proxy_v1"

@@ -12,6 +12,7 @@ from app.core.section_classification import BundledSectionRole
 from app.db.connection import init_schema, open_connection
 from app.db.migrations import (
     BL02_1_SCHEMA_VERSION,
+    BL04_V3_SCHEMA_VERSION,
     CURRENT_SCHEMA_VERSION,
     SchemaMigrationError,
     get_schema_version,
@@ -493,7 +494,7 @@ def test_populated_v2_database_migrates_cleanly_to_v3_preserving_facts_and_prove
 
     conn = open_connection(db_file)
     assert migrate_bl02_1_to_bl04_v3(conn) is True
-    assert get_schema_version(conn) == CURRENT_SCHEMA_VERSION
+    assert get_schema_version(conn) == BL04_V3_SCHEMA_VERSION
     assert conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
     assert conn.execute("PRAGMA foreign_key_check;").fetchall() == []
 
@@ -503,7 +504,7 @@ def test_populated_v2_database_migrates_cleanly_to_v3_preserving_facts_and_prove
     }
     assert rows == {"fact_ifrs": "IFRS_INR", "fact_indas": "IND_AS"}
 
-    # Re-running migration or init_schema is idempotent
+    # Re-running v3 migration is idempotent; init_schema upgrades cleanly to CURRENT_SCHEMA_VERSION (v4)
     assert migrate_bl02_1_to_bl04_v3(conn) is False
     init_schema(conn)
     assert get_schema_version(conn) == CURRENT_SCHEMA_VERSION
@@ -615,7 +616,7 @@ def test_v3_migration_rejects_active_caller_transaction_without_commit_or_rollba
 
     # Retry succeeds cleanly once caller has closed their transaction
     assert migrate_bl02_1_to_bl04_v3(conn) is True
-    assert get_schema_version(conn) == CURRENT_SCHEMA_VERSION
+    assert get_schema_version(conn) == BL04_V3_SCHEMA_VERSION
     conn.close()
 
 
@@ -644,7 +645,7 @@ def test_v3_migration_preserves_initial_foreign_keys_state_on_success_and_rollba
     assert int(conn_ok.execute("PRAGMA foreign_keys;").fetchone()[0]) == initial_fk
 
     assert migrate_bl02_1_to_bl04_v3(conn_ok) is True
-    assert get_schema_version(conn_ok) == CURRENT_SCHEMA_VERSION
+    assert get_schema_version(conn_ok) == BL04_V3_SCHEMA_VERSION
     assert int(conn_ok.execute("PRAGMA foreign_keys;").fetchone()[0]) == initial_fk
     conn_ok.close()
 
