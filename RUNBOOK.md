@@ -149,6 +149,127 @@ Wait for the deployment to complete successfully.
 
 If the tunnel URL has not changed and the existing deployment is working, an unnecessary redeployment is not required.
 
+
+# Updating Vercel Environment Variables Using CLI
+
+The Vercel CLI allows us to list, remove and add environment variables without using the Vercel dashboard.
+
+## Step 1 — Navigate to the frontend directory
+
+Open PowerShell and navigate to the frontend directory:
+
+```powershell
+cd "C:\Users\cavlc\OneDrive\Desktop\^^\BazaarLens\frontend"
+```
+
+## Step 2 — Check existing production environment variables
+
+Run:
+
+```powershell
+vercel env ls
+```
+
+Verify that the following variables exist for the **Production** environment:
+
+- `BL_BACKEND_ORIGIN`
+- `NEXT_PUBLIC_API_BASE_URL`
+
+The command displays the configured variables without revealing their actual values.
+
+## Step 3 — Update the Cloudflare Tunnel origin
+
+When the Cloudflare Quick Tunnel URL changes, replace the existing `BL_BACKEND_ORIGIN` value.
+
+### 3.1 Remove the existing variable
+
+```powershell
+vercel env rm BL_BACKEND_ORIGIN production
+```
+
+Confirm the removal if prompted.
+
+### 3.2 Add the updated variable
+
+```powershell
+vercel env add BL_BACKEND_ORIGIN production
+```
+
+The CLI will prompt you to enter the value.
+
+Paste the current Cloudflare Quick Tunnel URL, for example:
+
+```text
+https://example-name.trycloudflare.com
+```
+
+**Important:**
+- Enter only the tunnel origin.
+- Do not include `/api/v1` or any additional path.
+- Do not add a trailing slash.
+- Enter the value interactively rather than directly in the command, to avoid saving it in shell history.
+
+Keep `NEXT_PUBLIC_API_BASE_URL` unchanged at `/`.
+
+## Step 4 — Verify the environment variables
+
+Run:
+
+```powershell
+vercel env ls
+```
+
+Confirm that both variables are configured for Production.
+
+## Step 5 — Redeploy to Production
+
+Next.js rewrites use the backend origin configured at build time. Therefore, a changed tunnel URL requires a new production deployment.
+
+Run:
+
+```powershell
+vercel deploy --prod
+```
+
+Wait for the deployment to finish successfully.
+
+## Step 6 — Verify the production API connection
+
+Run:
+
+```powershell
+vercel curl https://bazaar-lens-delta.vercel.app/api/v1/health
+```
+
+Expected response:
+
+```json
+{
+  "status": "ok",
+  "service": "bazaar-lens-backend",
+  "version": "0.1.0",
+  "milestone": "T3"
+}
+```
+
+A successful response confirms that the Vercel production API proxy can communicate with the local FastAPI backend through the Cloudflare Tunnel.
+
+---
+
+## Important operational note
+
+You only need to update `BL_BACKEND_ORIGIN` and redeploy when the Cloudflare Quick Tunnel URL changes.
+
+If the URL remains unchanged after restarting the laptop:
+
+1. Start FastAPI.
+2. Start Cloudflare Tunnel.
+3. Verify local and tunnel health.
+4. Verify the existing Vercel production API connection.
+
+**No environment variable update or redeployment is necessary if the existing configuration still works.**
+
+
 ## 5. Production health verification
 
 Test the Vercel-to-backend connection:
