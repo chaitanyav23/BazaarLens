@@ -1,61 +1,50 @@
-# Bazaar Lens — Deployment & Startup Runbook
+# Bazaar Lens — Developer Operations & Startup Runbook
 
-**Purpose:** Start, operate, verify and shut down the ₹0/month Bazaar Lens production demo.
+**Purpose:** Start, verify, troubleshoot, and shut down a local Bazaar Lens backend connected to a Vercel-hosted frontend via Cloudflare Quick Tunnel.
 
-**Deployment architecture:**
-- Frontend: Vercel Hobby
-- Backend: Local Windows machine running FastAPI
-- Public backend connectivity: Cloudflare Quick Tunnel
-- Database: Local SQLite
-- Research corpus: Local PDFs
-- LLM: Google Gemini API through the backend
-
-**Production URL:** https://bazaar-lens-delta.vercel.app
+**Topology:**
+- Frontend: Vercel (same-origin `/api/:path*` external rewrite)
+- Backend: Local Windows host running FastAPI (loopback-only, `--workers 1`)
+- Public tunnel: Cloudflare Quick Tunnel (`cloudflared`)
+- Storage: Local SQLite Schema v5 (`WAL`, `STRICT`, `FTS5`) + local primary PDF corpus
+- LLM: Google Gemini API via backend adapter
 
 ---
 
-## 1. Important operating constraints
+## 1. Operating Constraints
 
-1. The Windows machine must remain powered on and awake while the demo is in use.
-2. The FastAPI backend and Cloudflare Tunnel must both remain running.
-3. SQLite and the research corpus remain on the local machine.
-4. The public frontend can load even when the backend is offline, but backend-dependent features will not work.
-5. Cloudflare Quick Tunnel URLs are temporary. A new URL requires updating the Vercel production environment variable and redeploying.
-6. Never commit `.env`, API keys, passwords, cookies, session tokens or Vercel credentials.
+1. The host machine must remain powered on and awake while the demo is in use.
+2. Both FastAPI and `cloudflared` must remain running for backend-dependent routes to work.
+3. SQLite and the PDF corpus remain local to the host machine (`data/processed/`).
+4. The frontend shell loads independently on Vercel, but login, research runs, and PDF inspection require the local backend and tunnel to be online.
+5. Cloudflare Quick Tunnel URLs are ephemeral: when a tunnel restarts with a new hostname, update `BL_BACKEND_ORIGIN` on the frontend host and trigger a production rebuild/redeploy.
+6. Never commit `.env`, API keys, passwords, cookies, session tokens, database files, or PDFs.
+
+---
 
 ## 2. Prerequisites
 
-Verify that the following are available:
-
 | Component | Purpose |
 |---|---|
-| Python virtual environment (`.venv`) | Backend runtime |
-| Node.js 22.x | Frontend/Vercel tooling |
-| Vercel CLI | Production deployment |
-| `cloudflared` | Quick Tunnel |
-| Gemini API key | Research synthesis |
+| Python 3.12 virtual environment (`.venv`) | Backend runtime |
+| Node.js 22.x | Frontend build/CLI tooling |
+| `cloudflared` | Outbound-only Quick Tunnel |
+| Configured `.env` (from `.env.example`) | Local runtime settings & Gemini API key |
+| Local SQLite DB & corpus PDFs | Persisted evidence under `data/processed/` |
 
-Repository location:
+Use `<REPO_ROOT>` below as the path to your local clone of this repository.
 
-```powershell
-C:\Users\cavlc\OneDrive\Desktop\^^\BazaarLens
-```
+---
 
-## 3. Cold startup after restarting Windows
+## 3. Startup Procedure
 
-Open three separate PowerShell terminals.
+Open three PowerShell terminals.
 
-### Terminal 1 — Start FastAPI
-
-Navigate to the repository root:
+### Terminal 1 — Start FastAPI (Loopback-Only, Single Worker)
 
 ```powershell
-cd "C:\Users\cavlc\OneDrive\Desktop\^^\BazaarLens"
-```
+cd "<REPO_ROOT>"
 
-Start the backend:
-
-```powershell
 .\.venv\Scripts\python.exe -m uvicorn app.main:app `
   --app-dir backend `
   --host 127.0.0.1 `
@@ -72,173 +61,30 @@ Application startup complete.
 Uvicorn running on http://127.0.0.1:8000
 ```
 
-Keep this terminal open.
+Keep this terminal open. (`--workers 1` is required for SQLite write safety and in-process rate/concurrency guards.)
 
 ### Terminal 2 — Start Cloudflare Quick Tunnel
-
-Open another PowerShell terminal:
 
 ```powershell
 cloudflared tunnel --url http://127.0.0.1:8000
 ```
 
-Wait for Cloudflare to provide a URL resembling:
+Copy the generated origin URL (without a trailing slash), e.g.:
 
 ```text
-https://example-name.trycloudflare.com
+https://<tunnel-subdomain>.trycloudflare.com
 ```
 
-Record the URL. Do not close this terminal.
+Keep this terminal open.
 
-### Terminal 3 — Verify connectivity
-
-First, test the local backend:
+### Terminal 3 — Verify Local & Tunnel Health
 
 ```powershell
+# Local backend
 Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/v1/health" -Method Get
-```
 
-Expected response should identify:
-
-- Status: `ok`
-- Service: `bazaar-lens-backend`
-- Version: `0.1.0`
-- Milestone: `T3`
-
-Next, test the public tunnel, replacing the example URL:
-
-```powershell
-Invoke-RestMethod -Uri "https://YOUR-TUNNEL-URL.trycloudflare.com/api/v1/health" -Method Get
-```
-
-The response should again report `ok`.
-
-## 4. Connect Vercel to the tunnel
-
-Compare the current tunnel URL with the production environment variable:
-
-`BL_BACKEND_ORIGIN`
-
-In the Vercel dashboard:
-
-1. Open the `bazaar-lens` project.
-2. Navigate to Settings → Environment Variables.
-3. Find `BL_BACKEND_ORIGIN`.
-4. Check its Production value against the current Cloudflare URL.
-5. If the URL has changed, update the value to the new tunnel origin, without a trailing slash.
-6. Preserve `NEXT_PUBLIC_API_BASE_URL` as `/`.
-7. Save the change.
-
-Do not modify unrelated environment variables.
-
-### Redeploy only when required
-
-If `BL_BACKEND_ORIGIN` changed, open a PowerShell terminal:
-
-```powershell
-cd "C:\Users\cavlc\OneDrive\Desktop\^^\BazaarLens\frontend"
-```
-
-Deploy:
-
-```powershell
-vercel deploy --prod
-```
-
-Wait for the deployment to complete successfully.
-
-If the tunnel URL has not changed and the existing deployment is working, an unnecessary redeployment is not required.
-
-
-# Updating Vercel Environment Variables Using CLI
-
-The Vercel CLI allows us to list, remove and add environment variables without using the Vercel dashboard.
-
-## Step 1 — Navigate to the frontend directory
-
-Open PowerShell and navigate to the frontend directory:
-
-```powershell
-cd "C:\Users\cavlc\OneDrive\Desktop\^^\BazaarLens\frontend"
-```
-
-## Step 2 — Check existing production environment variables
-
-Run:
-
-```powershell
-vercel env ls
-```
-
-Verify that the following variables exist for the **Production** environment:
-
-- `BL_BACKEND_ORIGIN`
-- `NEXT_PUBLIC_API_BASE_URL`
-
-The command displays the configured variables without revealing their actual values.
-
-## Step 3 — Update the Cloudflare Tunnel origin
-
-When the Cloudflare Quick Tunnel URL changes, replace the existing `BL_BACKEND_ORIGIN` value.
-
-### 3.1 Remove the existing variable
-
-```powershell
-vercel env rm BL_BACKEND_ORIGIN production
-```
-
-Confirm the removal if prompted.
-
-### 3.2 Add the updated variable
-
-```powershell
-vercel env add BL_BACKEND_ORIGIN production
-```
-
-The CLI will prompt you to enter the value.
-
-Paste the current Cloudflare Quick Tunnel URL, for example:
-
-```text
-https://example-name.trycloudflare.com
-```
-
-**Important:**
-- Enter only the tunnel origin.
-- Do not include `/api/v1` or any additional path.
-- Do not add a trailing slash.
-- Enter the value interactively rather than directly in the command, to avoid saving it in shell history.
-
-Keep `NEXT_PUBLIC_API_BASE_URL` unchanged at `/`.
-
-## Step 4 — Verify the environment variables
-
-Run:
-
-```powershell
-vercel env ls
-```
-
-Confirm that both variables are configured for Production.
-
-## Step 5 — Redeploy to Production
-
-Next.js rewrites use the backend origin configured at build time. Therefore, a changed tunnel URL requires a new production deployment.
-
-Run:
-
-```powershell
-vercel deploy --prod
-```
-
-Wait for the deployment to finish successfully.
-
-## Step 6 — Verify the production API connection
-
-Run:
-
-```powershell
-vercel curl https://bazaar-lens-delta.vercel.app/api/v1/health
+# Public tunnel
+Invoke-RestMethod -Uri "https://<tunnel-subdomain>.trycloudflare.com/api/v1/health" -Method Get
 ```
 
 Expected response:
@@ -252,125 +98,103 @@ Expected response:
 }
 ```
 
-A successful response confirms that the Vercel production API proxy can communicate with the local FastAPI backend through the Cloudflare Tunnel.
+---
+
+## 4. Connecting the Frontend Proxy (Only When Tunnel URL Changes)
+
+Next.js external rewrites are compiled at build time (`frontend/next.config.ts`). Whenever the Quick Tunnel origin changes:
+
+1. In your Vercel project environment settings (or via the Vercel CLI), update **Production** `BL_BACKEND_ORIGIN` to the exact new HTTPS tunnel origin with **no trailing slash** and **no `/api/v1` path**:
+   ```text
+   https://<tunnel-subdomain>.trycloudflare.com
+   ```
+2. Keep `NEXT_PUBLIC_API_BASE_URL` set to `/` so browser requests stay same-origin.
+3. Trigger a fresh production deployment (from `<REPO_ROOT>\frontend`):
+   ```powershell
+   cd "<REPO_ROOT>\frontend"
+   vercel deploy --prod
+   ```
+4. If the tunnel URL has not changed and the proxy health check succeeds, no env update or redeployment is needed.
+
+### Recommended Production Backend `.env` Settings (Local Host)
+
+Configure these strictly in your untracked local `.env` (never commit secrets):
+
+- `BL_ENV=production` (disables `/docs`, `/redoc`, `/openapi.json`; enables HSTS)
+- `BL_COOKIE_SECURE=true`
+- `BL_COOKIE_SAMESITE=lax`
+- `BL_TRUSTED_ORIGINS=<PRODUCTION_URL>` (exact HTTPS origin, no trailing slash)
+- `BL_COOKIE_DOMAIN` *(leave unset for same-origin Vercel rewrites)*
+- `BL_LLM_PROVIDER=gemini`
+- `BL_LLM_MODEL_ID=gemini-3.5-flash-lite`
+- `BL_LLM_API_KEY=<YOUR_GEMINI_API_KEY>`
+- `BL_LLM_TIMEOUT_SECONDS=75` (leaves headroom below Cloudflare's 100s response timeout)
+- `BL_LLM_MAX_RETRIES=0`
 
 ---
 
-## Important operational note
+## 5. End-to-End Proxy & Application Verification
 
-You only need to update `BL_BACKEND_ORIGIN` and redeploy when the Cloudflare Quick Tunnel URL changes.
-
-If the URL remains unchanged after restarting the laptop:
-
-1. Start FastAPI.
-2. Start Cloudflare Tunnel.
-3. Verify local and tunnel health.
-4. Verify the existing Vercel production API connection.
-
-**No environment variable update or redeployment is necessary if the existing configuration still works.**
-
-
-## 5. Production health verification
-
-Test the Vercel-to-backend connection:
+Verify through your deployed frontend URL `<PRODUCTION_URL>`:
 
 ```powershell
-vercel curl https://bazaar-lens-delta.vercel.app/api/v1/health
+Invoke-RestMethod -Uri "<PRODUCTION_URL>/api/v1/health" -Method Get
 ```
 
-Expected result: the same successful backend health response.
+Then open `<PRODUCTION_URL>` in a browser and confirm:
+- Login succeeds and displays the expected role.
+- Company list and persisted research runs load.
+- Evidence chips open PyMuPDF server-rendered highlighted pages and the original PDF.
+- Signing out clears the session and `/api/v1/auth/me` returns `401`.
 
-Then open:
+---
 
-https://bazaar-lens-delta.vercel.app
+## 6. User Account Provisioning
 
-Verify:
+Provision accounts locally using the interactive CLI (passwords are prompted via `getpass`, `>= 12` characters, and stored as salted `scrypt` hashes only):
 
-- The application loads.
-- Login works.
-- The expected role is displayed.
-- The company list loads.
-- Persisted research runs load.
-- Evidence PDFs can be opened.
+```powershell
+cd "<REPO_ROOT>\backend"
 
-Keep the FastAPI and Cloudflare terminals running throughout the demo.
+# Administrator account (can run deterministic and LLM synthesis briefs)
+..\.venv\Scripts\python.exe -m app.cli.create_admin --username <admin_username> --display-name "<Admin Display Name>" --role ADMIN
 
-## 6. User accounts and access
+# Read-only evaluator account (inspects persisted runs and filings only)
+..\.venv\Scripts\python.exe -m app.cli.create_admin --username <viewer_username> --display-name "<Viewer Display Name>" --role VIEWER
+```
 
-The current demo has two accounts:
+Never share `ADMIN` credentials with evaluators, and never store passwords in repository files.
 
-| Account | Role | Permissions |
-|---|---|---|
-| Founder Admin | ADMIN | Research execution and workspace access |
-| YBP 2.0 Evaluator | VIEWER | Inspect persisted research runs and filings |
+---
 
-Actual usernames:
+## 7. Shutdown Procedure
 
-- ADMIN: `your_admin_username`
-- VIEWER: `your_viewer_username`
+1. Sign out of the application in the browser.
+2. Press `Ctrl+C` in Terminal 2 (`cloudflared`).
+3. Press `Ctrl+C` in Terminal 1 (`uvicorn`).
+4. Close the terminals.
 
-Passwords are not stored in this document. Use the passwords established during account creation.
-
-Never share ADMIN credentials with evaluators.
-
-## 7. Shutdown procedure
-
-When finished:
-
-1. Sign out of the application.
-2. Stop the Cloudflare Tunnel with `Ctrl+C` in Terminal 2.
-3. Stop FastAPI with `Ctrl+C` in Terminal 1.
-4. Close the remaining terminals.
-
-The Vercel frontend remains deployed, but backend-dependent functionality will be unavailable until the local services are restarted.
+---
 
 ## 8. Troubleshooting
 
-| Symptom | Likely cause | Action |
+| Symptom | Likely Cause | Action |
 |---|---|---|
-| Frontend loads but API fails | Backend or tunnel is offline | Check both terminals |
-| Local health check fails | FastAPI failed to start | Inspect Terminal 1 |
-| Tunnel health check fails | Tunnel disconnected or backend unavailable | Restart and retest |
-| Vercel health check fails | Incorrect or outdated backend origin | Check `BL_BACKEND_ORIGIN` |
-| Frontend shows old backend errors after tunnel restart | Vercel rewrite still points to old tunnel | Update production variable and redeploy |
-| Login fails | Backend or session issue | Check backend availability and browser session |
-| Research fails | Backend, Gemini configuration or corpus issue | Inspect backend logs |
+| Frontend loads, API calls fail | Backend or tunnel offline | Check Terminals 1 and 2 |
+| Local health check fails | FastAPI startup or `.env` error | Inspect Terminal 1 logs |
+| Tunnel health check fails | Tunnel dropped or wrong local port | Restart `cloudflared` on `http://127.0.0.1:8000` |
+| Proxy health check fails after restart | Stale `BL_BACKEND_ORIGIN` on frontend | Update `BL_BACKEND_ORIGIN` and redeploy frontend |
+| Login returns `403 CSRF_ORIGIN_REJECTED` | `BL_TRUSTED_ORIGINS` mismatch | Match exact `<PRODUCTION_URL>` without trailing slash; restart Uvicorn |
+| Research run fails or times out | Upstream Gemini error, quota, or timeout | Inspect backend logs; verify `BL_LLM_TIMEOUT_SECONDS=75` and `BL_LLM_MAX_RETRIES=0` |
 
-## 9. Security precautions
+---
 
-- Never expose port 8000 directly to the public internet.
-- Keep FastAPI bound to `127.0.0.1`.
-- Do not share the Cloudflare tunnel URL unnecessarily.
-- Never paste API keys, passwords, cookies or CSRF tokens into chat or screenshots.
-- Do not disable CSRF, CORS, role checks or Vercel protection to resolve an error.
-- Preserve existing SQLite backups.
-- Do not modify frozen application artifacts as part of routine startup.
+## 9. Security Precautions
 
-## 10. Deployment architecture reminder
+- Keep FastAPI bound strictly to `127.0.0.1`; never expose port `8000` directly to the public internet.
+- Never paste API keys, passwords, cookies, session tokens, or CSRF tokens into chat, docs, or screenshots.
+- Do not disable CSRF, trusted-origin checks, RBAC, or rate limiting to work around configuration errors.
+- Take WAL-safe SQLite backups using `backend/app/db/backup.py` before schema or data maintenance.
+- Avoid running WSL2 SQLite in WAL mode over `/mnt/c/`; run natively on Windows NTFS.
 
-```text
-Browser
-   |
-   v
-Vercel Production Frontend
-   |
-   v
-Next.js API Rewrite
-   |
-   v
-Cloudflare Quick Tunnel
-   |
-   v
-Local FastAPI Backend
-   |
-   +---- SQLite Database
-   |
-   +---- Local Research Corpus
-   |
-   +---- Google Gemini API
-```
-
-**Operational rule:** Start local services → verify local health → verify tunnel health → verify Vercel proxy → open the application.
-
-**Last reviewed:** 20 December 2026
-
+**Last reviewed:** 26 December 2026

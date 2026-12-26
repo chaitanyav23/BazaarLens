@@ -1,9 +1,9 @@
 # Bazaar Lens — Product Requirements Document (PRD)
 
 **Document ID:** `BL-PRD-001`
-**Version:** `1.2.0` (Status Reconciled Post-`BL-03` — 17 December 2026)
-**Date:** 17 December 2026
-**Status:** Active Specification (`BL-01`–`BL-03` Completed & Accepted; Next: `BL-04` Pending Planning & Authorisation)
+**Version:** `1.3.0` (Status Reconciled Pre-Submission — 26 December 2026)
+**Date:** 26 December 2026
+**Status:** Infosys Vertical Slice Implemented (`BL-01`–`BL-06` / `T1`–`T3`, Schema v5); L&T Extraction (`BL-07`) & Gold Evaluation (`BL-08`) Pending
 **Program Context:** GIFT IFIH Young Builders' Program 2.0
 **Immediate Milestone:** Application-Ready Demonstrable Prototype (~24–25 December 2026)
 **License Posture:** Proprietary Prototype — All Rights Reserved
@@ -96,14 +96,14 @@ Restricted strictly to five core non-BFSI measures (Banking/NBFC accounting temp
 | **5** | **YoY & QoQ Comparisons** | Deterministic percentage growth (for Revenue, Operating Profit/EBITDA, PAT) and basis-point (`bps`) change (for Operating Margin) **only where comparable periods with matching reporting basis and definition exist**; otherwise marked `NOT_COMPARABLE` / `UNRESOLVED_UNCERTAINTY`. |
 
 ### 4.4 Core Functional Requirements
-- **`FR-01` (Company & Document Selection):** Select either showcase company, inspect available ingested primary PDFs by period and reporting basis, and select documents for analysis (with optional manual upload of primary PDFs).
+- **`FR-01` (Company & Document Selection):** Select an onboarded company and inspect ingested primary PDFs by period and reporting basis (manifest/CLI ingestion in `v0.1`; live browser PDF upload is deferred to `BL-D01`).
 - **`FR-02` (Scanned PDF Quarantine):** Detect scanned/image-only PDFs during ingestion (`PyMuPDF` character-density check) and quarantine them cleanly (`FLAGGED_SCANNED`) rather than emitting unreliable parses. OCR is deferred.
 - **`FR-03` (Provenance-Preserving Extraction):** Extract financial statement rows and presentation commentary blocks while preserving `document_id`, `page_number`, bounding-box/table location where available, verbatim text, and extraction method.
 - **`FR-04` (Exact Normalisation):** Preserve raw extracted strings while normalising monetary units (`₹ Crores`, `₹ Lakhs`, `₹ Millions`, `₹ Billions`, `Absolute ₹` → canonical INR + `₹ Crore` display), currency (`INR` vs. foreign currency mentions), fiscal period (`FY26-Q2`, etc.), and reporting basis (`CONSOLIDATED` vs. `STANDALONE`—never mixed).
 - **`FR-05` (Deterministic `Decimal` Comparison):** Compute the 5 scoped metrics in Python `decimal.Decimal` with reproducible input-fact lineage.
 - **`FR-06` (Narrative-vs-Numbers Analysis):** Pair management claims from Investor Presentations / essential MD&A excerpts against matching-period statutory facts and calculated metrics, assigning an evidence-linked verdict (`SUPPORTED`, `PARTIALLY_SUPPORTED`, `CONTRADICTED`, `INSUFFICIENT_EVIDENCE`).
-- **`FR-07` (Verified Research Brief):** Generate a concise structured brief via a single configured LLM provider behind a thin model-agnostic interface, gated by a deterministic post-verifier that checks citation IDs and inline numbers and downgrades unverified claims to `UNRESOLVED_UNCERTAINTY`.
-- **`FR-08` (Original PDF Evidence Inspector & Human Verification):** Allow the user to click any cited fact, calculated metric input, or management quote to view the exact page in the original PDF alongside raw extracted metadata, and flag/confirm low-confidence extractions.
+- **`FR-07` (Verified Research Brief):** Generate a structured brief via the configured Google Gemini adapter behind a thin model-agnostic `LLMProvider` interface, gated by the deterministic post-verifier (`V-01`–`V-07`) that validates anchor IDs, per-anchor numbers, accounting-standard separation, and non-advisory rules—separating `DETERMINISTIC_CHECKS_PASSED`/`FAILED` from human semantic review (`NOT_REVIEWED`).
+- **`FR-08` (Original PDF Evidence Inspector):** Allow the user to click any cited fact, calculated metric input, or management quote to open a **PyMuPDF server-rendered highlighted page** and authenticated byte-range original PDF alongside raw extracted metadata (`interactive cell-override editing` is deferred to `BL-D01`).
 
 ---
 
@@ -124,10 +124,14 @@ Restricted strictly to five core non-BFSI measures (Banking/NBFC accounting temp
 
 ## 6. Milestone Approvals & Remaining Decisions Requiring Founder Approval
 
-**Resolved Decisions:**
+**Resolved & Implemented Decisions:**
 1. **Revised Prototype Scope & Two-Company Corpus (`BL-01`):** Approved and accepted (`13` official primary PDFs verified for Infosys and Larsen & Toubro; Infosys bundled IFRS–INR Press Releases, Fact Sheets, and FY26 AR MD&A approved as initial narrative corpus).
 2. **Foundation Schema & Infosys Ingestion/Extraction (`BL-02`, `BL-02.1`, `BL-03`):** Completed and accepted (`BILLIONS` unit, dedicated `section_role` column, composite provenance FKs, and Infosys extraction with `26` Q2 FY27 facts manually verified).
+3. **Deterministic Engine & Schema v5 (`BL-04`, `FA-1`, `FA-3`):** Completed and migrated (`152` calculated metrics, `428` input links, 5-run idempotency, `14` physical `STRICT` tables + `1` `FTS5` virtual table, WAL-safe online backup).
+4. **LLM Provider Selection & Grounded Synthesis (`BL-05`, `T1`, `T2/T2.1/T2.1.1`):** Google Gemini REST adapter (`gemini-3.5-flash-lite`) implemented behind `LLMProvider`, paired with hardened `FTS5`/financial retrieval, honest-failure semantics, and deterministic post-verifier `V-01`–`V-07`.
+5. **Authenticated Workspace & Evidence Inspector (`T3.1`–`T3.8`):** Implemented session + `scrypt` + double-submit CSRF + RBAC auth, PyMuPDF server-rendered highlighted pages + byte-range PDF streaming (superseding `PDF.js`), Vercel same-origin `/api/:path*` rewrite proxy, and PostCSS `8.5.23` fix.
 
-**Remaining Decisions Requiring Founder Approval:**
-1. **Authorisation for `BL-04` (Deterministic Financial Engine):** Separate planning review and explicit Founder implementation authorisation to start `BL-04` ([implementation-backlog.md](./implementation-backlog.md)).
-2. **Single Initial LLM Provider Selection (`BL-05`):** Confirm which single LLM provider and model identifier will be configured behind `LLMProvider` after checking API credentials, quota, and reliability (not yet selected or integrated).
+**Remaining Open Items:**
+1. **Larsen & Toubro Onboarding (`BL-07`):** Extraction, deterministic engine run, and cross-company validation pending.
+2. **Formal Two-Company Gold Evaluation (`BL-08`):** `BL-Gold-v0.1` scoring across the remaining `102` Infosys facts, L&T, Slice C page/verdict checks, and Slice D negative controls pending.
+3. **Cloud-Hosted Backend:** Migration beyond the local Windows + Cloudflare Quick Tunnel demo setup (post-submission roadmap).

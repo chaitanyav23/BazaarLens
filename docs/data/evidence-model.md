@@ -3,7 +3,7 @@
 **Document ID:** `BL-DATA-001`
 **Version:** `2.0.0` (FA-3 / Schema v5 — 14 Physical `STRICT` Tables + `FTS5` + Formula Lineage & Lifecycle Governance)
 **Date:** 18 December 2026
-**Status:** Active Schema Specification (`user_version = 5` implemented; persistent DB migration pending separate authorisation)
+**Status:** Active Schema Specification (`user_version = 5` implemented and migrated on local persistent database)
 **Companion Documents:** [architecture.md](../architecture/architecture.md) · [PRD.md](../product/PRD.md)
 
 ---
